@@ -10,9 +10,13 @@ import litellm.exceptions
 from forecasting_tools import GeneralLlm
 
 from metaculus_bot.constants import (
+    ANTHROPIC_DIRECT_MODEL_MAP_BACKFILL,
+    ANTHROPIC_DIRECT_PREFIX,
     CREDIT_ALERT_RESUME_DATE,
     OAI_ANTH_OPENROUTER_KEY_ENV,
     OPENROUTER_API_KEY_ENV,
+    PERSONAL_ANTHROPIC_KEY_ENV,
+    anthropic_direct_profile_active,
     credit_alerts_active,
     donated_openrouter_key_enabled,
     gemini_use_donated_openrouter_key,
@@ -529,7 +533,12 @@ def build_llm_with_openrouter_fallback(model: str, *, role: str | None = None, *
     ``role`` names the spend line every completion of this LLM is booked under in the
     ``CREDIT_ROLE_SPEND`` ledger (``credit_telemetry.llm_call_metadata`` lists the roles in
     use). Pass it at every production call site; a missing role books as ``untagged``.
+
+    Under ``ROSTER_PROFILE=anthropic_direct`` an ``anthropic/<model>`` slug goes to
+    ``build_direct_anthropic_llm`` instead (docs/anthropic_profile.md).
     """
+    if model.startswith(ANTHROPIC_DIRECT_PREFIX) and anthropic_direct_profile_active():
+        return build_direct_anthropic_llm(model, role=role, **kwargs)
     if should_route_via_donated_key(model):
         special_key = os.getenv(OAI_ANTH_OPENROUTER_KEY_ENV)
         general_key = os.getenv(OPENROUTER_API_KEY_ENV)
@@ -551,3 +560,64 @@ def build_llm_with_openrouter_fallback(model: str, *, role: str | None = None, *
 
     # Every other slug: keyless, so litellm reads OPENROUTER_API_KEY from the environment.
     return GeneralLlm(model=model, metadata=llm_call_metadata(role, plain_llm_key_alias(model)), **kwargs)
+
+
+def ensure_direct_anthropic_model_map(model: str) -> bool:
+    """Register ``model`` in litellm's price map when the map lacks it; True when it had to.
+
+    litellm sends ``output_config.effort`` only to a model its map flags as supporting it, and
+    forecasting-tools sets ``litellm.drop_params``, under which an unknown model's effort is
+    dropped without an error. The map bundled with the pinned litellm has no ``claude-fable-5-2``,
+    so that member ran at the API's default effort (costlier, and booked at no price) whenever
+    litellm's remote map fetch at import failed. The entry is copied from a sibling the bundled
+    map does carry, with this model's prices (``constants.ANTHROPIC_DIRECT_MODEL_MAP_BACKFILL``).
+    A model the map already flags, or one with no backfill entry, is left alone.
+    """
+    bare = model.removeprefix(ANTHROPIC_DIRECT_PREFIX)
+    if litellm.model_cost.get(bare, {}).get("supports_output_config"):
+        return False
+    backfill = ANTHROPIC_DIRECT_MODEL_MAP_BACKFILL.get(bare)
+    if backfill is None:
+        return False
+    template_name, prices = backfill
+    template = litellm.model_cost.get(template_name)
+    if not template or not template.get("supports_output_config"):
+        return False
+    litellm.register_model({bare: {**template, **prices}})
+    logger.info("ROSTER_PROFILE: registered %s in litellm's model map from %s", bare, template_name)
+    return True
+
+
+def build_direct_anthropic_llm(model: str, *, role: str | None = None, **kwargs: Any) -> GeneralLlm:
+    """A plain GeneralLlm on the Anthropic API, billed to ``PERSONAL_ANT_KEY``, with no fallback.
+
+    The call sites pass OpenRouter-shaped kwargs, and two of them would reach Anthropic as
+    unknown body fields and 400 every call, so they are translated here once:
+    ``reasoning={"effort": X}`` becomes litellm's ``reasoning_effort=X`` (adaptive thinking plus
+    ``output_config.effort`` on the current models), and OpenRouter's
+    ``extra_body={"provider": ...}`` routing hint is dropped. Every other kwarg passes through.
+    A failed call raises like any other member failure; there is no OpenRouter key to fall
+    back to in this profile. Guide: docs/anthropic_profile.md.
+    """
+    if not model.startswith(ANTHROPIC_DIRECT_PREFIX):
+        raise ValueError(f"build_direct_anthropic_llm expects an {ANTHROPIC_DIRECT_PREFIX}<model> slug, got {model!r}")
+    ensure_direct_anthropic_model_map(model)
+    llm_kwargs = dict(kwargs)
+    reasoning = llm_kwargs.pop("reasoning", None)
+    if reasoning is not None:
+        if not isinstance(reasoning, dict) or set(reasoning) != {"effort"}:
+            raise ValueError(f"anthropic_direct accepts only reasoning={{'effort': ...}}, got {reasoning!r}")
+        if "reasoning_effort" in llm_kwargs:
+            raise ValueError("pass reasoning or reasoning_effort, not both")
+        llm_kwargs["reasoning_effort"] = reasoning["effort"]
+    extra_body = llm_kwargs.pop("extra_body", None)
+    if extra_body is not None:
+        remaining = {key: value for key, value in extra_body.items() if key != "provider"}
+        if remaining:
+            raise ValueError(f"anthropic_direct cannot forward extra_body keys {sorted(remaining)}")
+    return GeneralLlm(
+        model=model,
+        api_key=os.getenv(PERSONAL_ANTHROPIC_KEY_ENV),
+        metadata=llm_call_metadata(role, DIRECT_KEY_ALIAS),
+        **llm_kwargs,
+    )

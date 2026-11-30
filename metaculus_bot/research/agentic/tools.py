@@ -34,6 +34,7 @@ from time import monotonic
 from urllib.parse import urlparse
 
 from metaculus_bot.constants import (
+    ASKNEWS_API_KEY_ENV,
     ASKNEWS_BACKOFF_SECS,  # noqa: F401  # re-export: tests read the AskNews retry ladder's constants off this module
     ASKNEWS_CLIENT_ID_ENV,
     ASKNEWS_MAX_TRIES,  # noqa: F401  # re-export: see ASKNEWS_BACKOFF_SECS above
@@ -592,11 +593,12 @@ def _log_ladder_markers(result: FetchResult) -> None:
 
 
 async def search_news(query: str) -> ToolOutcome:
-    client_id = os.getenv(ASKNEWS_CLIENT_ID_ENV)
-    secret = os.getenv(ASKNEWS_SECRET_ENV)
-    if not client_id or not secret:
+    has_key = bool(os.getenv(ASKNEWS_API_KEY_ENV))
+    has_pair = bool(os.getenv(ASKNEWS_CLIENT_ID_ENV) and os.getenv(ASKNEWS_SECRET_ENV))
+    if not (has_key or has_pair):
         return _format_fetch_error(
-            f"AskNews credentials are not configured; set {ASKNEWS_CLIENT_ID_ENV} and {ASKNEWS_SECRET_ENV}.",
+            f"AskNews credentials are not configured; set {ASKNEWS_API_KEY_ENV}, "
+            f"or {ASKNEWS_CLIENT_ID_ENV} and {ASKNEWS_SECRET_ENV}.",
             method="news",
         )
     try:

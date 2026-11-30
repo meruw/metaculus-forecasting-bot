@@ -7,12 +7,22 @@ dispatched run that finds no new question makes no LLM call and spends nothing, 
 makes the extra firings free. COST GATE: ``--apply`` creates or changes a live schedule, and every
 firing it adds is a paid, publishing bot run, so it sits behind the operator's ask-first gate
 (AGENTS.md "Cost discipline"). The default dry run makes no write and needs no key; ``--apply``
-reads CRONJOB_API_KEY and GH_DISPATCH_TOKEN (a fine-grained PAT, Actions read/write on this
+reads CRONJOB_API_KEY and GH_DISPATCH_TOKEN (a fine-grained PAT, Actions read/write on the target
 repository only) from the environment after the repo's .env load and never prints either.
+
+Target and job set. With no option the script reconciles upstream's three jobs against
+No-Stream/nostreambot-metaculus-bot on ``main``, as it always has. ``--repo owner/name`` (or
+GH_DISPATCH_REPO) points the dispatch URL at a fork and ``--ref`` picks the branch the dispatched
+runs check out. ``--profile anthropic_direct`` (or ROSTER_PROFILE=anthropic_direct, the same switch
+the bot reads) swaps in that profile's single job, which dispatches
+run_bot_on_tournament_anthropic.yaml at :02, :17, :32 and :47 UTC; it needs an explicit repository
+because upstream has no such workflow (docs/anthropic_profile.md "Trigger reliability").
 
 Usage:
     make cronjob_dispatch_setup                                 # dry run: payloads (token redacted) + plan
     make cronjob_dispatch_setup ARGS="--apply"                  # PAID: create/update the live jobs; ask first
+    make cronjob_dispatch_setup ARGS="--profile anthropic_direct --repo owner/name"           # fork, dry run
+    make cronjob_dispatch_setup ARGS="--profile anthropic_direct --repo owner/name --apply"   # fork, PAID
 """
 
 from __future__ import annotations
@@ -20,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -32,14 +43,19 @@ from metaculus_bot.config import load_environment
 
 CRONJOB_API_KEY_ENV = "CRONJOB_API_KEY"
 GH_DISPATCH_TOKEN_ENV = "GH_DISPATCH_TOKEN"  # noqa: S105  # env var NAME, not a credential
+GH_DISPATCH_REPO_ENV = "GH_DISPATCH_REPO"
+# The same variable the bot reads (metaculus_bot.constants.ROSTER_PROFILE_ENV); a .env that runs the
+# anthropic_direct bot therefore also selects its dispatch job set here.
+ROSTER_PROFILE_ENV = "ROSTER_PROFILE"
 # The dry run builds its printed payloads with this in the token's place, so no secret is redacted after the fact.
 GH_DISPATCH_TOKEN_PLACEHOLDER = "<GH_DISPATCH_TOKEN>"  # noqa: S105  # a placeholder, not a credential
 
 CRONJOB_API_BASE = "https://api.cron-job.org"
-GITHUB_DISPATCH_URL = (
-    "https://api.github.com/repos/No-Stream/nostreambot-metaculus-bot/actions/workflows/{workflow}/dispatches"
-)
-GITHUB_DISPATCH_BODY = '{"ref":"main"}'
+DEFAULT_DISPATCH_REPO = "No-Stream/nostreambot-metaculus-bot"
+DEFAULT_DISPATCH_REF = "main"
+GITHUB_DISPATCH_URL_TEMPLATE = "https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches"
+# owner/name as GitHub allows them: one slash, no whitespace, and no "." or ".." name that could bend the URL.
+_REPO_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?$)[A-Za-z0-9._-]+")
 GITHUB_API_VERSION = "2022-11-28"
 REQUEST_TIMEOUT_SECS = 30
 # cron-job.org rate-limits PUT /jobs to one request per second.
@@ -54,6 +70,10 @@ SCHEDULE_FIELDS = ("timezone", "hours", "mdays", "minutes", "months", "wdays")
 NOTIFICATION_FIELDS = ("onFailure", "onSuccess", "onDisable")
 
 MANTIC_WORKFLOW_FILE = "run_bot_on_mantic.yaml"
+ANTHROPIC_DIRECT_WORKFLOW_FILE = "run_bot_on_tournament_anthropic.yaml"
+
+PROFILE_DEFAULT = "default"
+PROFILE_ANTHROPIC_DIRECT = "anthropic_direct"
 
 ACTION_CREATE = "create"
 ACTION_UPDATE = "update"
@@ -77,6 +97,27 @@ DISPATCH_JOBS: tuple[DispatchJob, ...] = (
     DispatchJob("metaculus-bot dispatch: mantic", MANTIC_WORKFLOW_FILE, (1, 16), enabled=True),
 )
 
+# The anthropic_direct fork schedules only its own workflow, so this set has one job and none of the
+# upstream ones. Four firings an hour, each five minutes ahead of the workflow's backstop cron
+# (:07/:22/:37/:52): when GitHub does deliver a cron firing, the dispatched run already holds the
+# concurrency group and the cron run queues behind it, finds nothing new and spends nothing.
+ANTHROPIC_DIRECT_DISPATCH_JOBS: tuple[DispatchJob, ...] = (
+    DispatchJob(
+        "metaculus-bot dispatch: anthropic_direct tournament",
+        ANTHROPIC_DIRECT_WORKFLOW_FILE,
+        (2, 17, 32, 47),
+        enabled=True,
+    ),
+)
+
+JOB_SETS: dict[str, tuple[DispatchJob, ...]] = {
+    PROFILE_DEFAULT: DISPATCH_JOBS,
+    PROFILE_ANTHROPIC_DIRECT: ANTHROPIC_DIRECT_DISPATCH_JOBS,
+}
+# Profiles whose workflow exists only in a fork: dispatching them to the upstream default repository
+# would 404 on every firing, so they need --repo or GH_DISPATCH_REPO.
+PROFILES_NEEDING_A_REPO = frozenset({PROFILE_ANTHROPIC_DIRECT})
+
 
 @dataclass(frozen=True)
 class PlannedAction:
@@ -94,11 +135,22 @@ class CronJobApiError(Exception):
         self.body = body
 
 
-def build_job_payload(job: DispatchJob, gh_token: str) -> dict[str, Any]:
+def dispatch_url(repo: str, workflow_file: str) -> str:
+    return GITHUB_DISPATCH_URL_TEMPLATE.format(repo=repo, workflow=workflow_file)
+
+
+def dispatch_body(ref: str) -> str:
+    """The dispatch request body, compact so the upstream jobs keep their exact ``{"ref":"main"}``."""
+    return json.dumps({"ref": ref}, separators=(",", ":"))
+
+
+def build_job_payload(
+    job: DispatchJob, gh_token: str, *, repo: str = DEFAULT_DISPATCH_REPO, ref: str = DEFAULT_DISPATCH_REF
+) -> dict[str, Any]:
     """The cron-job.org ``job`` object for ``job``, in the REST API's own field names."""
     return {
         "title": job.title,
-        "url": GITHUB_DISPATCH_URL.format(workflow=job.workflow_file),
+        "url": dispatch_url(repo, job.workflow_file),
         "enabled": job.enabled,
         "saveResponses": False,
         "requestMethod": REQUEST_METHOD_POST,
@@ -117,7 +169,7 @@ def build_job_payload(job: DispatchJob, gh_token: str) -> dict[str, Any]:
                 "X-GitHub-Api-Version": GITHUB_API_VERSION,
                 "Content-Type": "application/json",
             },
-            "body": GITHUB_DISPATCH_BODY,
+            "body": dispatch_body(ref),
         },
         "notification": {"onFailure": True, "onSuccess": False, "onDisable": True},
     }
@@ -225,6 +277,16 @@ def render_action(action: PlannedAction, *, applied: bool) -> str:
     return f"{label:<13} id={job_id:<9} minutes={minutes:<6} enabled={enabled:<6} {action.payload['title']}"
 
 
+@dataclass(frozen=True)
+class Target:
+    """Where the jobs dispatch to and which jobs they are."""
+
+    profile: str
+    repo: str
+    ref: str
+    jobs: tuple[DispatchJob, ...]
+
+
 def missing_secrets() -> list[str]:
     return [name for name in (CRONJOB_API_KEY_ENV, GH_DISPATCH_TOKEN_ENV) if not os.environ.get(name)]
 
@@ -236,27 +298,66 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Create or update the live cron-job.org jobs. PAID: every firing is a bot run; ask the operator first.",
     )
+    parser.add_argument(
+        "--repo",
+        help=f"owner/name the jobs dispatch to (default: ${GH_DISPATCH_REPO_ENV}, else {DEFAULT_DISPATCH_REPO}).",
+    )
+    parser.add_argument(
+        "--ref",
+        default=DEFAULT_DISPATCH_REF,
+        help=f"Branch the dispatched runs check out (default: {DEFAULT_DISPATCH_REF}).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=sorted(JOB_SETS),
+        help=f"Job set to reconcile (default: ${ROSTER_PROFILE_ENV} when it names one, else {PROFILE_DEFAULT}).",
+    )
     return parser
+
+
+def resolve_target(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Target:
+    """Flags first, then the environment (read after the .env load), then the upstream defaults."""
+    profile = args.profile
+    if profile is None:
+        env_profile = os.environ.get(ROSTER_PROFILE_ENV, "").strip().lower()
+        profile = env_profile if env_profile in JOB_SETS else PROFILE_DEFAULT
+    repo = (args.repo or os.environ.get(GH_DISPATCH_REPO_ENV, "")).strip()
+    if not repo:
+        if profile in PROFILES_NEEDING_A_REPO:
+            parser.error(
+                f"--profile {profile} dispatches a workflow only a fork has; pass --repo owner/name "
+                f"or set {GH_DISPATCH_REPO_ENV}"
+            )
+        repo = DEFAULT_DISPATCH_REPO
+    if not _REPO_PATTERN.fullmatch(repo):
+        parser.error(f"--repo must look like owner/name, got {repo!r}")
+    ref = args.ref.strip()
+    if not ref or any(char.isspace() for char in ref):
+        parser.error(f"--ref must be a branch name, got {args.ref!r}")
+    return Target(profile=profile, repo=repo, ref=ref, jobs=JOB_SETS[profile])
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     load_environment()
+    target = resolve_target(parser, args)
     missing = missing_secrets()
     if args.apply and missing:
         parser.error(f"--apply needs {' and '.join(missing)} in the environment or .env")
     if not args.apply:
-        for job in DISPATCH_JOBS:
+        print(f"Target: {target.repo} ref={target.ref} profile={target.profile}")
+        for job in target.jobs:
             print(f"--- {job.title} ({job.workflow_file}) ---")
-            print(json.dumps(build_job_payload(job, GH_DISPATCH_TOKEN_PLACEHOLDER), indent=2))
+            payload = build_job_payload(job, GH_DISPATCH_TOKEN_PLACEHOLDER, repo=target.repo, ref=target.ref)
+            print(json.dumps(payload, indent=2))
     if missing:
         print(
             f"Skipped reading the cron-job.org account: {' and '.join(missing)} not set, so there is no create/update plan."
         )
         return 0
     gh_token = os.environ[GH_DISPATCH_TOKEN_ENV]
-    payloads = [build_job_payload(job, gh_token) for job in DISPATCH_JOBS]
+    payloads = [build_job_payload(job, gh_token, repo=target.repo, ref=target.ref) for job in target.jobs]
     client = CronJobClient(os.environ[CRONJOB_API_KEY_ENV])
     try:
         actions = plan_actions(client, payloads)

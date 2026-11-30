@@ -22,10 +22,12 @@ from forecasting_tools.data_models.questions import ConditionalQuestion, DateQue
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
 from forecasting_tools.util.misc import clean_indents
 
+from metaculus_bot.account_preflight import assert_anthropic_account_usable
 from metaculus_bot.aggregation_pipeline import AggregationPipeline
 from metaculus_bot.aggregation_strategies import (
     AggregationStrategy,
 )
+from metaculus_bot.attempt_memory import drop_exhausted, record_attempts
 from metaculus_bot.close_margin import format_close_margin_marker
 from metaculus_bot.comment.formatting import (
     build_unified_explanation,
@@ -33,6 +35,7 @@ from metaculus_bot.comment.formatting import (
 )
 from metaculus_bot.config import load_environment
 from metaculus_bot.constants import (
+    ANTHROPIC_DIRECT_RAW_NEWS_FORECASTER_MODEL,
     CONDITIONAL_STACKING_BINARY_PROB_RANGE_THRESHOLD,
     CONDITIONAL_STACKING_MC_MAX_OPTION_THRESHOLD,
     CONDITIONAL_STACKING_NUMERIC_NORMALIZED_THRESHOLD,
@@ -42,7 +45,9 @@ from metaculus_bot.constants import (
     PER_QUESTION_WALL_CLOCK_DEADLINE,
     TIME_BUDGET_MIN_VIABLE_S,
     TS_ANCHOR_CHART_ENABLED_ENV,
+    anthropic_direct_profile_active,
     env_flag_enabled,
+    raw_news_forecaster_enabled,
 )
 from metaculus_bot.degradation_counters import (
     DegradationSnapshot,
@@ -364,7 +369,9 @@ class TemplateForecaster(CompactLoggingForecastBot):
             unforecasted_questions = [q for q in questions if not q.already_forecasted]
             if len(questions) != len(unforecasted_questions):
                 logger.info(f"Skipping {len(questions) - len(unforecasted_questions)} previously forecasted questions")
-            questions = unforecasted_questions
+            # The skip guard knows only published questions; this one knows the ones that keep failing.
+            # A no-op unless QUESTION_ATTEMPTS_PATH is set (docs/anthropic_profile.md "Attempt memory").
+            questions = drop_exhausted(unforecasted_questions)
 
         # Stable, so questions sharing a close time keep fetch order; a missing close_time sorts LAST (no urgency).
         questions = sorted(
@@ -387,6 +394,13 @@ class TemplateForecaster(CompactLoggingForecastBot):
                 ",".join(str(q.id_of_post) for q in dropped),
             )
             questions = list(questions)[: self.max_questions_per_run]
+
+        if questions and anthropic_direct_profile_active():
+            # Exhausted credits or a revoked key stop the run here, before any research quota is spent.
+            await assert_anthropic_account_usable()
+        if self.skip_previously_forecasted_questions:
+            # Counted before any spend, so a run that dies mid-question still used an attempt.
+            record_attempts(questions)
 
         if questions:
             bot_name = getattr(self, "name", "Bot")
@@ -687,15 +701,7 @@ class TemplateForecaster(CompactLoggingForecastBot):
         summary_report = "_Full research in the RESEARCH section below._"
 
         qid_for_log = question.id_of_question
-        tasks = cast(
-            list[Coroutine[Any, Any, ReasonedPrediction[Any]]],
-            [
-                self._forecaster_with_soft_deadline(
-                    question, research, llm_instance, qid=qid_for_log, chart_b64=chart_b64
-                )
-                for llm_instance in self._forecaster_llms
-            ],
-        )
+        tasks = self._forecaster_tasks(question, research, chart_b64)
         (
             valid_predictions,
             errors,
@@ -856,6 +862,54 @@ class TemplateForecaster(CompactLoggingForecastBot):
             n_used=n_used,
             n_configured=n_configured,
         )
+
+    def _forecaster_tasks(
+        self, question: MetaculusQuestion, research: str, chart_b64: str | None
+    ) -> list[Coroutine[Any, Any, ReasonedPrediction[Any]]]:
+        """One soft-deadlined forecast coroutine per roster member, each on the bundle that member reads."""
+        qid = question.id_of_question
+        # Popped whether or not it is used, so the stash cannot grow across a batch.
+        raw_news_research = self._research.pop_raw_news_bundle(qid)
+        return cast(
+            list[Coroutine[Any, Any, ReasonedPrediction[Any]]],
+            [
+                self._forecaster_with_soft_deadline(
+                    question,
+                    self._research_for_forecaster(llm_instance, research, raw_news_research, qid=qid),
+                    llm_instance,
+                    qid=qid,
+                    chart_b64=chart_b64,
+                )
+                for llm_instance in self._forecaster_llms
+            ],
+        )
+
+    def _research_for_forecaster(
+        self, llm: GeneralLlm, research: str, raw_news_research: str, *, qid: int | None
+    ) -> str:
+        """The bundle one forecaster reads: the shared one, or the raw-news variant for the designated member.
+
+        Input diversity for the single-vendor anthropic_direct roster (docs/anthropic_profile.md
+        "Input diversity"): one member reads the raw AskNews articles instead of the summarizer's
+        briefing, so a briefing that omits or misreads something does not mislead every member the
+        same way. It needs an ensemble to diversify, so a lone forecaster (spend pacing's last
+        levels) reads the shared bundle like everyone else.
+        """
+        if (
+            not raw_news_research
+            or len(self._forecaster_llms) < 2
+            or llm.model != ANTHROPIC_DIRECT_RAW_NEWS_FORECASTER_MODEL
+            or not raw_news_forecaster_enabled()
+        ):
+            return research
+        logger.info(
+            "RAW_NEWS_FORECASTER: question=%s model=%s shared_chars=%d raw_view_chars=%d",
+            qid,
+            llm.model,
+            len(research),
+            len(raw_news_research),
+        )
+        return raw_news_research
 
     async def _forecaster_with_soft_deadline(
         self,

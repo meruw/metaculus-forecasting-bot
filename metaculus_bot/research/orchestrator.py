@@ -29,6 +29,7 @@ from forecasting_tools import GeneralLlm
 from forecasting_tools.data_models.questions import MetaculusQuestion
 
 from metaculus_bot.constants import (
+    ANTHROPIC_SEARCH_MODEL_ENV,
     DEFAULT_MAX_CONCURRENT_RESEARCH,
     FINANCIAL_DATA_ENABLED_ENV,
     GEMINI_SEARCH_ENABLED_ENV,
@@ -38,10 +39,13 @@ from metaculus_bot.constants import (
     PREDICTION_MARKETS_ENABLED_ENV,
     RESOLUTION_SOURCE_ENABLED_ENV,
     TS_ANCHOR_ENABLED_ENV,
+    anthropic_search_enabled,
     env_flag_enabled,
+    raw_news_forecaster_enabled,
 )
 from metaculus_bot.fallback_openrouter import _record_deprecation_if_matched
 from metaculus_bot.llm_retry import llm_error_fields
+from metaculus_bot.prompts import RAW_NEWS_VIEW_BANNER, SUMMARIZER_SOFT_FAIL_BANNER
 from metaculus_bot.research import degradation_views
 from metaculus_bot.research.asknews_summarization import summarize_asknews
 from metaculus_bot.research.gap_fill_stages import run_gap_fill_passes
@@ -54,6 +58,7 @@ from metaculus_bot.research.provider_diagnostics import (
 from metaculus_bot.research.provider_fanout import _empty_provider, await_providers_within_deadline
 from metaculus_bot.research.providers import (
     ResearchCallable,
+    anthropic_search_provider,
     choose_provider_with_name,
     is_asknews_subscription_error,
     native_search_provider,
@@ -92,6 +97,9 @@ class ResearchOrchestrator:
         self._research_sink = research_sink
         # Withheld from the forecaster-facing text. See docs/research.md "Orchestrator implementation notes".
         self._comment_diagnostics: dict[int, str] = {}
+        # qid -> the same bundle with the raw AskNews articles in place of the briefing, for the one
+        # forecaster that reads them (anthropic_direct input diversity). Popped by the forecaster.
+        self._raw_news_bundles: dict[int, str] = {}
         # Any exception, not just timeouts. See docs/research.md "Orchestrator implementation notes".
         self.provider_failure_count: int = 0
         # Alertable: ships raw articles as the briefing. See docs/research.md "Orchestrator implementation notes".
@@ -154,9 +162,13 @@ class ResearchOrchestrator:
                 # Off the fast path nothing else counts this. See docs/research.md "Orchestrator implementation notes".
                 self._record_research_budget_cut(question, fast_path=fast_path)
 
+            research_before_gap_fill = research
             research, gap_fill_v2_payload = await self._run_gap_fill_passes(
                 question, research, fast_path=fast_path, time_budget=time_budget
             )
+            if research != research_before_gap_fill:
+                # The raw-news bundle was assembled before gap-fill and would lack what it added.
+                self.pop_raw_news_bundle(getattr(question, "id_of_question", None))
 
             gap_fill_used = "## Targeted Gap-Fill (second pass)" in research
 
@@ -209,6 +221,38 @@ class ResearchOrchestrator:
             return ""
         return self._comment_diagnostics.pop(qid, "")
 
+    def pop_raw_news_bundle(self, qid: int | None) -> str:
+        """Return-and-clear the raw-news variant of a question's bundle; ``""`` when there is none.
+
+        The variant is the published bundle with one change: the AskNews section holds the raw
+        articles under ``RAW_NEWS_VIEW_BANNER`` instead of the summarizer's briefing. It exists
+        only when ``raw_news_forecaster_enabled()``, outside backtests, and when the briefing is a
+        real summary (after a summarizer soft-fail everyone already reads the raw articles).
+        """
+        if qid is None:
+            return ""
+        return self._raw_news_bundles.pop(qid, "")
+
+    def _stash_raw_news_bundle(
+        self, question: MetaculusQuestion, results: list[tuple[str, ProviderResult]], asknews_raw: str
+    ) -> None:
+        """Assemble and keep the raw-news variant of ``results`` for the forecaster that reads it."""
+        qid = getattr(question, "id_of_question", None)
+        if qid is None or self._is_benchmarking or not asknews_raw.strip() or not raw_news_forecaster_enabled():
+            return
+        swapped = [
+            (
+                f"{RAW_NEWS_VIEW_BANNER}\n\n{asknews_raw}"
+                if result.name == "asknews" and text.strip() and SUMMARIZER_SOFT_FAIL_BANNER not in text
+                else text,
+                result,
+            )
+            for text, result in results
+        ]
+        if all(new_text == old_text for (new_text, _), (old_text, _) in zip(swapped, results, strict=True)):
+            return
+        self._raw_news_bundles[qid], _ = assemble_provider_sections(swapped)
+
     def _lookup_research_cache(self, question: MetaculusQuestion) -> tuple[int | None, str | None]:
         cache_key = getattr(question, "id_of_question", None)
         if not self._is_benchmarking or self._research_cache is None or cache_key is None:
@@ -251,6 +295,18 @@ class ResearchOrchestrator:
             providers.append(
                 (
                     native_search_provider(model, is_benchmarking=self._is_benchmarking),
+                    "native_search",
+                )
+            )
+
+        # ROSTER_PROFILE=anthropic_direct only, where the OpenAI block above is forced off: Claude with
+        # Anthropic's web search tool takes the same slot and name (docs/anthropic_profile.md).
+        if not fast_path and anthropic_search_enabled():
+            providers.append(
+                (
+                    anthropic_search_provider(
+                        os.getenv(ANTHROPIC_SEARCH_MODEL_ENV), is_benchmarking=self._is_benchmarking
+                    ),
                     "native_search",
                 )
             )
@@ -387,7 +443,9 @@ class ResearchOrchestrator:
 
         results = await await_providers_within_deadline(providers, _run_one, time_budget)
         combined, provider_results = assemble_provider_sections(results)
-        return combined, provider_results, asknews_raw_holder.get("text", "")
+        asknews_raw = asknews_raw_holder.get("text", "")
+        self._stash_raw_news_bundle(question, results, asknews_raw)
+        return combined, provider_results, asknews_raw
 
     async def _summarize_asknews(self, question: MetaculusQuestion, research: str) -> str:
         """Summarize raw AskNews articles, counting a soft-fail on the way through.

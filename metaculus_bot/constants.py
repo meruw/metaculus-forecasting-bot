@@ -192,6 +192,72 @@ def check_fall_cup_reminder(logger: logging.Logger | None = None, today: date | 
 
 load_environment()  # early, so ASKNEWS_* values are read correctly at import time in local runs
 
+# --- Roster profile (opt-in, read before process start) ---
+
+# Unset keeps the OpenRouter roster unchanged. `anthropic_direct` runs every LLM role on the
+# Anthropic API with PERSONAL_ANT_KEY alone. Guide: docs/anthropic_profile.md.
+ROSTER_PROFILE_ENV: str = "ROSTER_PROFILE"
+ROSTER_PROFILE_DEFAULT: str = "default"
+ROSTER_PROFILE_ANTHROPIC_DIRECT: str = "anthropic_direct"
+_KNOWN_ROSTER_PROFILES: frozenset[str] = frozenset({ROSTER_PROFILE_DEFAULT, ROSTER_PROFILE_ANTHROPIC_DIRECT})
+# litellm's direct-provider prefix; a slug carrying it bypasses OpenRouter entirely.
+ANTHROPIC_DIRECT_PREFIX: str = "anthropic/"
+# Support-role models for the anthropic_direct profile (forecasters live in llm_configs.py).
+ANTHROPIC_DIRECT_UTILITY_MODEL: str = "anthropic/claude-haiku-5-5"  # extraction, parsing, classification
+ANTHROPIC_DIRECT_UTILITY_EFFORT: str = "low"
+ANTHROPIC_DIRECT_SUMMARIZER_MODEL: str = "anthropic/claude-sonnet-5-5"  # AskNews briefing
+ANTHROPIC_DIRECT_SUMMARIZER_EFFORT: str = "low"
+# Effort override for the Fable forecaster, the profile's largest single cost (read at import).
+# Unset keeps the roster default in llm_configs.ANTHROPIC_DIRECT_FORECASTER_EFFORTS.
+ANTHROPIC_DIRECT_FABLE_EFFORT_ENV: str = "ANTHROPIC_DIRECT_FABLE_EFFORT"
+ANTHROPIC_DIRECT_EFFORT_LEVELS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max"})
+# litellm sends output_config.effort only to models its price map flags, and under drop_params
+# (which forecasting-tools sets) it drops the effort silently for a model the map does not know.
+# The map bundled with the pinned litellm lacks Fable 5.2 (added upstream in 1.111.0), so the
+# profile registers it from a sibling entry when the remote map fetch at import did not supply it.
+# Values are per token: $8 / $40 per million, batch at half. Receipt: docs/anthropic_profile.md.
+ANTHROPIC_DIRECT_MODEL_MAP_BACKFILL: dict[str, tuple[str, dict[str, float]]] = {
+    # model: (sibling entry to copy, this model's prices)
+    "claude-fable-5-2": (
+        "claude-fable-5-1",
+        {
+            "input_cost_per_token": 8e-06,
+            "output_cost_per_token": 4e-05,
+            "input_cost_per_token_batches": 4e-06,
+            "output_cost_per_token_batches": 2e-05,
+            "cache_creation_input_token_cost": 1e-05,
+            "cache_creation_input_token_cost_above_1hr": 1.6e-05,
+            "cache_creation_input_token_cost_batches": 5e-06,
+            "cache_read_input_token_cost": 2e-07,
+            "cache_read_input_token_cost_batches": 1e-07,
+        },
+    ),
+}
+
+
+def roster_profile() -> str:
+    """The active roster profile, ``default`` when ``ROSTER_PROFILE`` is unset or empty.
+
+    Fails shut on an unknown value: a typo must not silently run the OpenRouter roster with
+    keys the operator never configured.
+    """
+    raw = os.getenv(ROSTER_PROFILE_ENV, "").strip().lower()
+    profile = raw or ROSTER_PROFILE_DEFAULT
+    if profile not in _KNOWN_ROSTER_PROFILES:
+        raise ValueError(
+            f"{ROSTER_PROFILE_ENV}={raw!r} is not a known roster profile; expected one of {sorted(_KNOWN_ROSTER_PROFILES)}"
+        )
+    return profile
+
+
+def anthropic_direct_profile_active() -> bool:
+    """Whether ``ROSTER_PROFILE=anthropic_direct`` is set (read at call time)."""
+    return roster_profile() == ROSTER_PROFILE_ANTHROPIC_DIRECT
+
+
+# Import-time snapshot for the module-level model constants below and the llm_configs singletons.
+ANTHROPIC_DIRECT_AT_IMPORT: bool = anthropic_direct_profile_active()
+
 DEFAULT_MAX_CONCURRENT_RESEARCH: int = 6  # conservative for AskNews; adjust after observing rate limits
 
 BENCHMARK_BATCH_SIZE: int = 4  # modest, to balance concurrency against provider rate limits
@@ -212,6 +278,8 @@ OPENROUTER_API_KEY_ENV: str = "OPENROUTER_API_KEY"
 OAI_ANTH_OPENROUTER_KEY_ENV: str = "OAI_ANTH_OPENROUTER_KEY"
 ASKNEWS_CLIENT_ID_ENV: str = "ASKNEWS_CLIENT_ID"
 ASKNEWS_SECRET_ENV: str = "ASKNEWS_SECRET"  # noqa: S105  # env var NAME, not a credential
+# Newer AskNews accounts issue a single API key instead of a client id/secret pair; either works.
+ASKNEWS_API_KEY_ENV: str = "ASKNEWS_API_KEY"
 EXA_API_KEY_ENV: str = "EXA_API_KEY"
 METACULUS_TOKEN_ENV: str = "METACULUS_TOKEN"  # noqa: S105  # env var NAME, not a credential
 PERSONAL_ANTHROPIC_KEY_ENV: str = "PERSONAL_ANT_KEY"
@@ -226,6 +294,8 @@ def env_flag_enabled(env_name: str, *, default: bool = False) -> bool:
     When the env var is unset (or empty string), returns ``default``.
     Explicit "false"/"0"/"no" always returns False, regardless of default.
     """
+    if env_name in ANTHROPIC_DIRECT_FORCED_OFF_FLAGS and anthropic_direct_profile_active():
+        return False
     raw = os.getenv(env_name, "").lower()
     if raw == "":
         return default
@@ -394,6 +464,49 @@ NATIVE_SEARCH_VERBOSITY_DEFAULT: str = "low"
 NATIVE_SEARCH_MAX_RESULTS: int = 20  # web options passed to the OpenRouter plugins
 NATIVE_SEARCH_CONTEXT_SIZE: str = "high"  # "low", "medium", "high"
 
+# --- Anthropic web search provider (anthropic_direct profile only) ---
+
+# The profile's stand-in for OpenAI native search: one Claude call carrying Anthropic's server-side
+# web_search tool. It only runs under ROSTER_PROFILE=anthropic_direct, publishes under the
+# "native_search" provider name and reuses the NATIVE_SEARCH_* token cap and timeouts above.
+# Cost and receipts: docs/anthropic_profile.md "Anthropic web search".
+ANTHROPIC_SEARCH_ENABLED_ENV: str = "ANTHROPIC_SEARCH_ENABLED"
+ANTHROPIC_SEARCH_MODEL_ENV: str = "ANTHROPIC_SEARCH_MODEL"
+# Haiku, not Sonnet: a search turn re-reads its accumulated results on every server-side iteration,
+# so the bill is almost all input tokens plus the $0.01 per search fee. Haiku 5.5 has two price
+# tiers: $0.10 / $0.50 per million tokens up to a 100K-token prompt and $0.50 / $2.50 on the WHOLE
+# request beyond it, and a turn's reported input is the sum over its iterations. Estimated $0.04
+# to $0.09 a question at the cap below, against about $0.23 on Sonnet (no tier, $2 per million).
+ANTHROPIC_SEARCH_DEFAULT_MODEL: str = "anthropic/claude-haiku-5-5"
+ANTHROPIC_SEARCH_EFFORT: str = "medium"
+# Searches per question. 3, not 6: at an assumed ~13K tokens of results per search, the summed
+# input of a 3-search turn is about 90K tokens, at the edge of the cheap tier, while 6 searches
+# sum to about 300K and cost about $0.21 a question ($0.15 of tokens at the upper tier plus $0.06
+# of fees). The API bills $10 per 1,000 searches, so this also caps the fee at $0.03. Unmeasured:
+# read max_prompt_tokens on the native_search CREDIT_ROLE_SPEND row before raising it.
+ANTHROPIC_SEARCH_MAX_USES_ENV: str = "ANTHROPIC_SEARCH_MAX_USES"
+ANTHROPIC_SEARCH_MAX_USES_DEFAULT: int = 3
+# Tool versions. The dynamic-filtering one runs code execution under the hood to trim results
+# before they reach the context, which would also keep a turn inside Haiku's cheap tier.
+# Anthropic's docs name it for Opus, Sonnet and Fable; for Haiku 5.5 they list programmatic tool
+# calling (which it builds on) but not the tool itself, so it probably works there. Haiku still
+# defaults to the basic version because a wrong guess is a 400 on every question and no paid call
+# has been made; ANTHROPIC_SEARCH_TOOL_VERSION switches it after one live probe.
+ANTHROPIC_SEARCH_TOOL_VERSION_ENV: str = "ANTHROPIC_SEARCH_TOOL_VERSION"
+ANTHROPIC_SEARCH_TOOL_BASIC: str = "web_search_20250305"
+ANTHROPIC_SEARCH_TOOL_DYNAMIC: str = "web_search_20260209"
+ANTHROPIC_SEARCH_TOOL_VERSIONS: frozenset[str] = frozenset({ANTHROPIC_SEARCH_TOOL_BASIC, ANTHROPIC_SEARCH_TOOL_DYNAMIC})
+# Seconds to wait before each retry of a FAST search failure (a 429 or an overloaded API). The
+# ladder spans a little over a minute because Anthropic's rate limits are per-minute buckets and
+# a search turn is the profile's largest single request; the default ladder's 41 s can end before
+# the bucket has refilled. A slow failure is never retried (llm_retry's elapsed gate).
+ANTHROPIC_SEARCH_RETRY_BACKOFFS: tuple[float, ...] = (2.0, 15.0, 45.0)
+# The least a search answer must be to count as research: this many characters and at least one
+# link. A long search turn can end with stop_reason pause_turn, which litellm reports as a normal
+# stop, so without this floor a bare preamble ("Let me search for that.") became the web research
+# section. A real answer to the research prompt runs to thousands of characters with inline links.
+ANTHROPIC_SEARCH_MIN_ANSWER_CHARS: int = 200
+
 # --- Resolution-Source Fetcher (Tier 1) ---
 
 # The char caps here bound RAW fetched content only; LLM-emitted research is never truncated.
@@ -469,6 +582,9 @@ URL_CONTEXT_SIZE_GATE_TOKENS: int = 100_000
 # effort unchanged pending a decision. Receipt: docs/constants.md "PAGE_DIGEST_EXTRACTOR_MODEL".
 PAGE_DIGEST_EXTRACTOR_MODEL: str = "openrouter/openai/gpt-6-luna"
 PAGE_DIGEST_EXTRACTOR_EFFORT: str = "medium"
+if ANTHROPIC_DIRECT_AT_IMPORT:  # docs/anthropic_profile.md
+    PAGE_DIGEST_EXTRACTOR_MODEL = ANTHROPIC_DIRECT_UTILITY_MODEL
+    PAGE_DIGEST_EXTRACTOR_EFFORT = ANTHROPIC_DIRECT_UTILITY_EFFORT
 # 20 -> 30 s 2026-09-22; gpt-6-luna digests measured 1.4-4.8 s. Receipt: docs/constants.md "PAGE_DIGEST_EXTRACTOR_TIMEOUT_S".
 PAGE_DIGEST_EXTRACTOR_TIMEOUT_S: float = 30.0
 # Left to the caller's outer wait_for so the digest returns first. Receipt: docs/constants.md "PAGE_DIGEST_WALL_MARGIN_S".
@@ -609,6 +725,8 @@ FRED_API_KEY_ENV: str = "FRED_API_KEY"
 # Capability-saturated, so the cheapest capable tier. luna->GPT-6 luna 2026-09-22.
 # Receipt: docs/constants.md "FINANCIAL_CLASSIFIER_MODEL".
 FINANCIAL_CLASSIFIER_MODEL: str = "openrouter/openai/gpt-6-luna"
+if ANTHROPIC_DIRECT_AT_IMPORT:  # docs/anthropic_profile.md
+    FINANCIAL_CLASSIFIER_MODEL = ANTHROPIC_DIRECT_UTILITY_MODEL
 FINANCIAL_CLASSIFIER_TIMEOUT: int = 30
 # Never spent as a bare period="Nd". Receipt: docs/constants.md "FINANCIAL_YFINANCE_LOOKBACK_DAYS".
 FINANCIAL_YFINANCE_LOOKBACK_DAYS: int = 390
@@ -700,6 +818,11 @@ BACKTEST_OVERFETCH_RATIO: int = 3
 # Saturated backtest-only screen, cheapest capable tier. luna->GPT-6 luna 2026-09-22.
 # Receipt: docs/constants.md "LEAKAGE_DETECTOR_MODEL".
 LEAKAGE_DETECTOR_MODEL: str = "openrouter/openai/gpt-6-luna"
+# Under ROSTER_PROFILE=anthropic_direct the screen runs on the Anthropic API instead, since the
+# profile holds no OpenRouter key. Sonnet rather than Haiku: a missed leak inflates every arm's
+# score, and one screening call per backtest question is cents either way.
+ANTHROPIC_DIRECT_LEAKAGE_DETECTOR_MODEL: str = "anthropic/claude-sonnet-5-5"
+LEAKAGE_DETECTOR_EFFORT: str = "high"
 
 # --- Per-type stacking gates ---
 
@@ -767,3 +890,128 @@ RAW_RESEARCH_MAX_PAYLOAD_CHARS: int = 200_000
 # and visible output. Explicit limits avoid lower, provider-dependent defaults.
 OPENROUTER_OUTPUT_TOKEN_LIMIT: int = 128_000  # Current OpenAI and Anthropic production slots.
 GEMINI_OUTPUT_TOKEN_LIMIT: int = 65_536  # Argon's lowest route; Carbon's Vertex US/EU routes (2026-11-13).
+
+# --- anthropic_direct profile: research and stacking flags forced OFF ---
+
+# Each needs an OpenAI, Google or Exa key the profile does not carry (stacking reaches OpenAI
+# native search through the targeted-search enrichment). env_flag_enabled returns False for
+# these whatever the environment says. Guide: docs/anthropic_profile.md.
+ANTHROPIC_DIRECT_FORCED_OFF_FLAGS: frozenset[str] = frozenset(
+    {
+        NATIVE_SEARCH_ENABLED_ENV,
+        GEMINI_SEARCH_ENABLED_ENV,
+        GAP_FILL_ENABLED_ENV,
+        GAP_FILL_V2_ENABLED_ENV,
+        RESOLUTION_SOURCE_URL_CONTEXT_ENABLED_ENV,
+        BINARY_STACKING_ENABLED_ENV,
+        MC_STACKING_ENABLED_ENV,
+        NUMERIC_STACKING_ENABLED_ENV,
+    }
+)
+
+
+def anthropic_search_enabled() -> bool:
+    """Whether the Anthropic web search provider runs: the profile is active and its flag is on.
+
+    Outside ``ROSTER_PROFILE=anthropic_direct`` the flag is inert, so setting it by mistake on
+    an OpenRouter workflow cannot start billing a key that workflow never configured.
+    """
+    return anthropic_direct_profile_active() and env_flag_enabled(ANTHROPIC_SEARCH_ENABLED_ENV)
+
+
+# --- Per-run question cap ---
+
+# Unset keeps TemplateForecaster's own default; "unlimited" removes the cap. Guide: docs/anthropic_profile.md.
+MAX_QUESTIONS_PER_RUN_ENV: str = "MAX_QUESTIONS_PER_RUN"
+MAX_QUESTIONS_PER_RUN_UNLIMITED: str = "unlimited"
+
+# --- Input diversity: one forecaster reads the raw news (anthropic_direct profile only) ---
+
+# Every member of this profile is a Claude model reading one shared research bundle, and upstream's
+# worst misses are the ones where every member agreed on a shared briefing. With this flag on, one
+# member (ANTHROPIC_DIRECT_RAW_NEWS_FORECASTER_MODEL) gets the raw AskNews articles in
+# place of the summarizer's briefing, so an omission or misreading in the briefing is not shared
+# by the whole ensemble. Everything else in its bundle is unchanged. Inert outside the profile, in
+# backtests and when fewer than two forecasters run. Guide: docs/anthropic_profile.md "Input diversity".
+RAW_NEWS_FORECASTER_ENABLED_ENV: str = "RAW_NEWS_FORECASTER_ENABLED"
+# The member that reads them. Sonnet, because the raw articles are several times the briefing's
+# tokens and Sonnet's input is the cheapest on the roster ($2 per million tokens).
+ANTHROPIC_DIRECT_RAW_NEWS_FORECASTER_MODEL: str = "anthropic/claude-sonnet-5-5"
+
+
+def raw_news_forecaster_enabled() -> bool:
+    """Whether one forecaster reads the raw AskNews articles: the profile is active and its flag is on."""
+    return anthropic_direct_profile_active() and env_flag_enabled(RAW_NEWS_FORECASTER_ENABLED_ENV)
+
+
+# --- Monthly spend pacing (anthropic_direct profile only) ---
+
+# The profile runs on a fixed amount of API credits per billing cycle, and credits that run out
+# early forfeit every question left in the cycle. With MONTHLY_BUDGET_USD set, each run reads the
+# cycle's spend so far from a small ledger file and, when the spend is ahead of the pro-rated
+# budget, forecasts with a cheaper roster. Unset leaves pacing off; a malformed value stops the
+# run. Both variables are inert outside the profile. Guide: docs/anthropic_profile.md "Spend pacing".
+MONTHLY_BUDGET_USD_ENV: str = "MONTHLY_BUDGET_USD"
+# Day of the month (UTC) the credits renew, 1 to 28. Unset means the 1st.
+BUDGET_CYCLE_START_DAY_ENV: str = "BUDGET_CYCLE_START_DAY"
+BUDGET_CYCLE_START_DAY_DEFAULT: int = 1
+BUDGET_CYCLE_START_DAY_MAX: int = 28
+# Where the running total lives. The workflow restores this file before the run and saves it
+# after; unset means nothing is recorded and pacing reads a spend of zero.
+SPEND_LEDGER_PATH_ENV: str = "SPEND_LEDGER_PATH"
+# Ledger cycles kept on disk: the current one and the one before it, for the operator to read.
+SPEND_LEDGER_CYCLES_KEPT: int = 2
+# The first tenth of a cycle is read as already elapsed, so one early burst of questions does not
+# throttle the roster before there is any rate to judge.
+SPEND_PACING_GRACE_FRACTION: float = 0.10
+# The remaining budget is never spread over less than one day, so the last hours of a cycle
+# cannot read a few leftover dollars as unlimited headroom.
+SPEND_PACING_MIN_HORIZON_DAYS: float = 1.0
+# The ladder, richest first: (name, minimum headroom, forecasters dropped, web search on).
+# Headroom is the remaining budget divided by what the rest of the cycle costs at the budgeted
+# daily rate, so 1.0 is exactly on pace. A run takes the first level whose minimum it meets; each
+# minimum is that level's own estimated cost relative to the full roster ($0.94, $0.60, $0.32 and
+# $0.23 a question), rounded up. "Forecasters dropped" counts entries of
+# llm_configs.ANTHROPIC_DIRECT_PACING_DROP_ORDER. Pacing never skips a question: an unforecast
+# question scores zero, and the credit limit itself is the hard stop.
+SPEND_PACING_LEVELS: tuple[tuple[str, float, int, bool], ...] = (
+    ("full", 1.00, 0, True),
+    ("no_fable", 0.65, 1, True),
+    ("sonnet_only", 0.40, 2, True),
+    ("sonnet_only_no_search", float("-inf"), 2, False),
+)
+
+# --- Per-question attempt memory (set by the anthropic_direct workflow) ---
+
+# The skip guard only knows published questions, so one on which every forecaster fails is
+# researched again on every run of its window. With QUESTION_ATTEMPTS_PATH set the bot counts the
+# attempts it starts per question in that file and stops at the cap. Unset, nothing is read or
+# written. Guide: docs/anthropic_profile.md "Attempt memory".
+QUESTION_ATTEMPTS_PATH_ENV: str = "QUESTION_ATTEMPTS_PATH"
+QUESTION_MAX_ATTEMPTS_ENV: str = "QUESTION_MAX_ATTEMPTS"
+# Three tries bound a doomed question at about three research bundles (under $1 in the profile)
+# while leaving a transient failure two more chances.
+QUESTION_MAX_ATTEMPTS_DEFAULT: int = 3
+# Between two attempts on one question. With a run every 15 minutes, back-to-back retries would
+# all land inside the same outage; 40 minutes puts the three attempts at roughly 0, 45 and 90
+# minutes of a 3-hour window, each still early enough for the full research path.
+QUESTION_ATTEMPT_MIN_GAP_SECONDS: int = 40 * 60
+# Rows older than this are dropped on write; a tournament question is open for 3 hours.
+QUESTION_ATTEMPTS_RETENTION_DAYS: int = 7
+
+# --- Anthropic account preflight (anthropic_direct profile only) ---
+
+# One minimal call on the utility model before a run starts any question, so exhausted credits or
+# a revoked key stop the run before it spends AskNews quota on forecasts that cannot be made.
+# 64 tokens leave room for the reply after the model's (always-on) thinking.
+ANTHROPIC_ACCOUNT_PREFLIGHT_MAX_TOKENS: int = 64
+ANTHROPIC_ACCOUNT_PREFLIGHT_TIMEOUT_SECONDS: int = 30
+# A wrong or revoked key, and a key without access.
+ANTHROPIC_ACCOUNT_BLOCK_STATUS_CODES: frozenset[int] = frozenset({401, 403})
+# Exhausted credits and a reached spend limit both arrive as a 400 invalid_request_error; these
+# lowercase fragments of the API's message are what tells them from a malformed request.
+ANTHROPIC_ACCOUNT_BLOCK_MESSAGE_MARKERS: tuple[str, ...] = (
+    "credit balance is too low",
+    "api usage limits",
+    "billing",
+)

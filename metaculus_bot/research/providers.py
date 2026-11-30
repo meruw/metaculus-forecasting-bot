@@ -24,6 +24,18 @@ from forecasting_tools import GeneralLlm
 from forecasting_tools.data_models.questions import MetaculusQuestion
 
 from metaculus_bot.constants import (
+    ANTHROPIC_SEARCH_DEFAULT_MODEL,
+    ANTHROPIC_SEARCH_EFFORT,
+    ANTHROPIC_SEARCH_MAX_USES_DEFAULT,
+    ANTHROPIC_SEARCH_MAX_USES_ENV,
+    ANTHROPIC_SEARCH_MIN_ANSWER_CHARS,
+    ANTHROPIC_SEARCH_MODEL_ENV,
+    ANTHROPIC_SEARCH_RETRY_BACKOFFS,
+    ANTHROPIC_SEARCH_TOOL_BASIC,
+    ANTHROPIC_SEARCH_TOOL_DYNAMIC,
+    ANTHROPIC_SEARCH_TOOL_VERSION_ENV,
+    ANTHROPIC_SEARCH_TOOL_VERSIONS,
+    ASKNEWS_API_KEY_ENV,
     ASKNEWS_BACKOFF_SECS,
     ASKNEWS_CLIENT_ID_ENV,
     ASKNEWS_MAX_CONCURRENCY,
@@ -43,8 +55,12 @@ from metaculus_bot.constants import (
     NATIVE_SEARCH_VERBOSITY_ENV,
     RESEARCH_PROVIDER_ENV,
 )
-from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
-from metaculus_bot.llm_retry import invoke_with_transient_retry
+from metaculus_bot.fallback_openrouter import build_direct_anthropic_llm, build_llm_with_openrouter_fallback
+from metaculus_bot.llm_retry import (
+    DEFAULT_TRANSIENT_BACKOFFS,
+    invoke_with_transient_retry,
+    is_transient_or_rate_limited,
+)
 from metaculus_bot.prompts import web_research_prompt
 from metaculus_bot.research.provider_diagnostics import record_provider_detail
 from metaculus_bot.research.raw_log import record_raw_research
@@ -100,6 +116,29 @@ async def asknews_rate_gate() -> None:
     ``research.agentic.tools``).
     """
     await _asknews_rate_gate()
+
+
+def asknews_auth_kwargs() -> dict[str, str] | None:
+    """AskNews SDK credentials from the environment, or None when AskNews is not configured.
+
+    ``ASKNEWS_API_KEY`` (the single key newer accounts receive) wins over the older
+    ``ASKNEWS_CLIENT_ID`` + ``ASKNEWS_SECRET`` pair; a half-set pair counts as not configured.
+    """
+    api_key = os.getenv(ASKNEWS_API_KEY_ENV)
+    if api_key:
+        return {"api_key": api_key}
+    client_id = os.getenv(ASKNEWS_CLIENT_ID_ENV)
+    secret = os.getenv(ASKNEWS_SECRET_ENV)
+    if client_id and secret:
+        return {"client_id": client_id, "client_secret": secret}
+    return None
+
+
+def asknews_auth_label(auth: dict[str, str]) -> str:
+    """A log-safe description of ``auth``: never the secret, at most a client-id prefix."""
+    if "api_key" in auth:
+        return "api_key"
+    return f"client_id={auth['client_id'][:8]}..."  # HARNESS-SCAN-EXEMPT-subsampling: a log-line preview, not a data reduction
 
 
 def get_asknews_semaphore() -> asyncio.Semaphore:
@@ -227,20 +266,13 @@ def _asknews_provider() -> ResearchCallable:
                 AsyncAskNewsSDK,
             )
 
-            client_id = os.getenv(ASKNEWS_CLIENT_ID_ENV)
-            secret = os.getenv(ASKNEWS_SECRET_ENV)
-            if not client_id or not secret:
-                raise ValueError("ASKNEWS_CLIENT_ID and ASKNEWS_SECRET environment variables must be set")
+            auth = asknews_auth_kwargs()
+            if auth is None:
+                raise ValueError("Set ASKNEWS_API_KEY, or both ASKNEWS_CLIENT_ID and ASKNEWS_SECRET, to use AskNews")
 
-            logger.info(
-                f"AskNews: Using custom integration, client_id={client_id[:8]}..."  # HARNESS-SCAN-EXEMPT-subsampling: a log-line preview, not a data reduction
-            )
+            logger.info(f"AskNews: Using custom integration, auth={asknews_auth_label(auth)}")
 
-            async with AsyncAskNewsSDK(
-                client_id=client_id,
-                client_secret=secret,
-                scopes={"news"},
-            ) as sdk:
+            async with AsyncAskNewsSDK(**auth, scopes={"news"}) as sdk:
                 logger.info(f"AskNews: Waiting {_ASKNEWS_PHASE_WAIT_SEC}s before hot news call...")
                 await asyncio.sleep(_ASKNEWS_PHASE_WAIT_SEC)
                 hot_articles, hot_attempt_used = await _asknews_phase(
@@ -394,6 +426,55 @@ def build_native_search_llm(
     return build_llm_with_openrouter_fallback(**kwargs)
 
 
+async def _run_web_search(
+    llm: GeneralLlm,
+    question: MetaculusQuestion,
+    *,
+    is_benchmarking: bool,
+    log_name: str,
+    retry_label: str = "native_search",
+    retry_predicate: Callable[[BaseException], bool] | None = None,
+    retry_backoffs: tuple[float, ...] = DEFAULT_TRANSIENT_BACKOFFS,
+    invoke: Callable[[str], Awaitable[str]] | None = None,
+) -> str:
+    """One web-search research call: the shared prompt, the wall cap, the raw log and the UTM strip.
+
+    The three ``retry_*`` arguments default to what OpenAI native search has always used (the
+    transient predicate, which leaves a rate limit to the OpenRouter key swap). The Anthropic
+    provider passes its own, because it has no second key.
+    """
+    from metaculus_bot.constants import (  # noqa: PLC0415  # late read: tests patch this constant on the constants module
+        NATIVE_SEARCH_WALL_TIMEOUT,
+    )
+
+    prompt = web_research_prompt(
+        question.question_text,
+        resolution_criteria=question.resolution_criteria or "",
+        fine_print=question.fine_print or "",
+        # The MC ballot (None on other types): a model can only search names it was shown (q44952).
+        options=getattr(question, "options", None),
+        is_benchmarking=is_benchmarking,
+        citation_style="markdown",
+    )
+    logger.info(f"{log_name}: Calling {llm.model} for research")
+    # The wrapper owns the wall cap and recovers instant aiohttp blips without retrying a stall.
+    result = await invoke_with_transient_retry(
+        (lambda: invoke(prompt)) if invoke is not None else (lambda: llm.invoke(prompt)),
+        wall_timeout=NATIVE_SEARCH_WALL_TIMEOUT,
+        label=retry_label,
+        backoffs=retry_backoffs,
+        predicate=retry_predicate,
+    )
+    logger.info(f"{log_name}: Got {len(result)} chars from {llm.model}")
+    record_raw_research(
+        qid=getattr(question, "id_of_question", None),
+        provider="native_search",
+        payload=result,
+    )
+    # Only the forecaster-facing text is stripped; the raw log above keeps the untouched payload.
+    return _strip_utm_source(result)
+
+
 def _native_search_provider(
     model_slug: str | None = None,
     is_benchmarking: bool = False,
@@ -401,33 +482,151 @@ def _native_search_provider(
     """Research provider using models with native web search capability via OpenRouter :online suffix."""
 
     async def _fetch(question: MetaculusQuestion) -> str:
-        from metaculus_bot.constants import (  # noqa: PLC0415  # late read: tests patch this constant on the constants module
-            NATIVE_SEARCH_WALL_TIMEOUT,
+        return await _run_web_search(
+            build_native_search_llm(model_slug), question, is_benchmarking=is_benchmarking, log_name="NativeSearch"
         )
 
-        llm = build_native_search_llm(model_slug)
-        prompt = web_research_prompt(
-            question.question_text,
-            resolution_criteria=question.resolution_criteria or "",
-            fine_print=question.fine_print or "",
-            # The MC ballot (None on other types): a model can only search names it was shown (q44952).
-            options=getattr(question, "options", None),
+    return _fetch
+
+
+def anthropic_search_tool(model: str) -> dict[str, Any]:
+    """Anthropic's server-side ``web_search`` tool definition for ``model``.
+
+    The tool runs on Anthropic's side inside the one completion, so there is no client loop. The
+    version defaults by model (``ANTHROPIC_SEARCH_TOOL_VERSION`` overrides it) and ``max_uses``
+    caps the per-search fee. A malformed override fails shut, since a typo would otherwise reach
+    the API as a 400 on every question.
+    """
+    version = os.getenv(ANTHROPIC_SEARCH_TOOL_VERSION_ENV, "").strip() or (
+        ANTHROPIC_SEARCH_TOOL_BASIC if "haiku" in model else ANTHROPIC_SEARCH_TOOL_DYNAMIC
+    )
+    if version not in ANTHROPIC_SEARCH_TOOL_VERSIONS:
+        raise ValueError(
+            f"{ANTHROPIC_SEARCH_TOOL_VERSION_ENV}={version!r} is not a known web search tool version; "
+            f"expected one of {sorted(ANTHROPIC_SEARCH_TOOL_VERSIONS)}"
+        )
+    raw_max_uses = os.getenv(ANTHROPIC_SEARCH_MAX_USES_ENV, "").strip()
+    try:
+        max_uses = int(raw_max_uses) if raw_max_uses else ANTHROPIC_SEARCH_MAX_USES_DEFAULT
+    except ValueError:
+        max_uses = 0
+    if max_uses <= 0:
+        raise ValueError(f"{ANTHROPIC_SEARCH_MAX_USES_ENV}={raw_max_uses!r} must be a positive integer")
+    return {"type": version, "name": "web_search", "max_uses": max_uses}
+
+
+def build_anthropic_search_llm(model_slug: str | None = None, *, role: str = "native_search") -> GeneralLlm:
+    """A direct-Anthropic GeneralLlm carrying the server-side web search tool.
+
+    The anthropic_direct profile's counterpart of ``build_native_search_llm``, booked under the
+    same ``native_search`` spend role. Model, effort, search cap and cost: docs/anthropic_profile.md
+    "Anthropic web search".
+    """
+    model = model_slug or os.getenv(ANTHROPIC_SEARCH_MODEL_ENV) or ANTHROPIC_SEARCH_DEFAULT_MODEL
+    return build_direct_anthropic_llm(
+        model,
+        role=role,
+        temperature=None,  # these models reject sampling params; None makes litellm omit it
+        max_tokens=NATIVE_SEARCH_MAX_TOKENS,
+        timeout=NATIVE_SEARCH_TIMEOUT,
+        allowed_tries=1,  # the caller's wall is the budget, as for native search
+        reasoning={"effort": ANTHROPIC_SEARCH_EFFORT},
+        tools=[anthropic_search_tool(model)],
+    )
+
+
+def format_cited_sources(citations: object) -> str:
+    """A markdown "Sources" list from litellm's Anthropic ``citations`` field, or "" when there are none.
+
+    Claude returns web-search citations as structured metadata on its text blocks (litellm exposes
+    them as ``message.provider_specific_fields["citations"]``, a list per text block) and often
+    writes no URL into the text itself. Without this list the forecasters would get uncited prose
+    and the answer floor would reject a turn that did search (seen live on the first smoke run).
+    """
+    if not isinstance(citations, list):
+        return ""
+    seen: dict[str, str] = {}
+    for block in citations:
+        for citation in block if isinstance(block, list) else [block]:
+            if not isinstance(citation, dict):
+                continue
+            url = citation.get("url")
+            if isinstance(url, str) and url.startswith(("http://", "https://")) and url not in seen:
+                title = citation.get("title")
+                seen[url] = title.strip() if isinstance(title, str) and title.strip() else url
+    if not seen:
+        return ""
+    lines = [f"- [{title.replace('[', '(').replace(']', ')')}]({url})" for url, title in seen.items()]
+    return "\n\nSources:\n" + "\n".join(lines)
+
+
+async def invoke_search_with_sources(llm: GeneralLlm, prompt: str) -> str:
+    """Call ``llm`` once through litellm and return its text plus the cited sources.
+
+    The same request ``GeneralLlm.invoke`` would send (its model, effort, tools and spend-role
+    metadata all live in ``litellm_kwargs``), read directly so the citations are not dropped.
+    """
+    import litellm  # noqa: PLC0415  # late import: tests patch litellm's transport, not this module
+
+    litellm.drop_params = True  # as GeneralLlm sets before every call
+    response = await litellm.acompletion(messages=llm.model_input_to_message(prompt), **llm.litellm_kwargs)
+    message = response.choices[0].message  # type: ignore[union-attr]
+    text = message.content if isinstance(message.content, str) else ""
+    fields = getattr(message, "provider_specific_fields", None) or {}
+    return text + format_cited_sources(fields.get("citations"))
+
+
+_LINK_RE = re.compile(r"https?://", re.IGNORECASE)
+
+
+def _require_cited_research(text: str) -> str:
+    """``text`` when it is a research answer, else raise so the provider is marked errored.
+
+    The search loop runs server-side inside one completion, and a turn that stops early (a
+    ``pause_turn``, which litellm reports as a normal stop, or a model that never searched) comes
+    back as a short preamble with no link in it. Handing that to the forecasters as the web
+    research section would be worse than handing them nothing.
+    """
+    stripped = text.strip()
+    has_link = _LINK_RE.search(stripped) is not None
+    if len(stripped) < ANTHROPIC_SEARCH_MIN_ANSWER_CHARS or not has_link:
+        raise RuntimeError(
+            f"Anthropic web search returned no cited research ({len(stripped)} chars, "
+            f"{'too short' if has_link else 'no link'}): a paused or search-less turn"
+        )
+    return text
+
+
+def anthropic_search_provider(
+    model_slug: str | None = None,
+    is_benchmarking: bool = False,
+) -> ResearchCallable:
+    """Research provider using Claude with Anthropic's server-side web search tool.
+
+    It fills the ``native_search`` slot under ROSTER_PROFILE=anthropic_direct, where OpenAI
+    native search is forced off, so everything downstream (the section heading, the raw log,
+    the fast-path shed, the diagnostics) treats it as that provider.
+
+    An answer that is too short or carries no link is a provider failure, not research (see
+    ``_require_cited_research``). A fast 429 or an overloaded API (529) is retried over about a minute: this call has no
+    OpenRouter key swap behind it, and a new Console organization starts on the lowest rate-limit
+    tier while a search turn is the profile's largest request. A slow failure is never retried.
+    """
+
+    async def _fetch(question: MetaculusQuestion) -> str:
+        llm = build_anthropic_search_llm(model_slug)
+        result = await _run_web_search(
+            llm,
+            question,
             is_benchmarking=is_benchmarking,
-            citation_style="markdown",
+            log_name="AnthropicSearch",
+            retry_label="anthropic_search",
+            retry_predicate=is_transient_or_rate_limited,
+            retry_backoffs=ANTHROPIC_SEARCH_RETRY_BACKOFFS,
+            invoke=lambda prompt: invoke_search_with_sources(llm, prompt),
         )
-        logger.info(f"NativeSearch: Calling {llm.model} for research")
-        # The wrapper owns the wall cap and recovers instant aiohttp blips without retrying a stall.
-        result = await invoke_with_transient_retry(
-            lambda: llm.invoke(prompt), wall_timeout=NATIVE_SEARCH_WALL_TIMEOUT, label="native_search"
-        )
-        logger.info(f"NativeSearch: Got {len(result)} chars from {llm.model}")
-        record_raw_research(
-            qid=getattr(question, "id_of_question", None),
-            provider="native_search",
-            payload=result,
-        )
-        # Only the forecaster-facing text is stripped; the raw log above keeps the untouched payload.
-        return _strip_utm_source(result)
+        # Not retried: a second search turn costs as much as the first and usually stops the same way.
+        return _require_cited_research(result)
 
     return _fetch
 
@@ -456,8 +655,10 @@ def _forced_provider_choice(
         return _empty_provider(), "none"
     if forced_lc == "asknews":
         # Fail fast if creds missing to make misconfig obvious
-        if not (os.getenv(ASKNEWS_CLIENT_ID_ENV) and os.getenv(ASKNEWS_SECRET_ENV)):
-            raise ValueError("RESEARCH_PROVIDER=asknews requires ASKNEWS_CLIENT_ID and ASKNEWS_SECRET to be set")
+        if asknews_auth_kwargs() is None:
+            raise ValueError(
+                "RESEARCH_PROVIDER=asknews requires ASKNEWS_API_KEY, or ASKNEWS_CLIENT_ID and ASKNEWS_SECRET, to be set"
+            )
         return _asknews_provider(), "asknews"
     # Any other value behaves as auto
     return None
@@ -465,7 +666,7 @@ def _forced_provider_choice(
 
 def _auto_provider_choice() -> tuple[ResearchCallable, str]:
     """Choose AskNews when configured, or return an empty provider."""
-    if os.getenv(ASKNEWS_CLIENT_ID_ENV) and os.getenv(ASKNEWS_SECRET_ENV):
+    if asknews_auth_kwargs() is not None:
         return _asknews_provider(), "asknews"
 
     return _empty_provider(), "none"

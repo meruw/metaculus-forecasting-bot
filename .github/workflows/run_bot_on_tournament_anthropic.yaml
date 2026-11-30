@@ -1,0 +1,370 @@
+name: Forecast on new AI tournament questions (Anthropic only)
+
+# ROSTER_PROFILE=anthropic_direct: the FutureEval tournament with ONLY a Metaculus token, an
+# Anthropic Console key (PERSONAL_ANT_KEY) and the free AskNews bot-maker credentials (FRED
+# optional). Every LLM role runs on the Anthropic API; research that needs OpenAI, Google or
+# Exa is forced off in code. Setup, cost and what is off: docs/anthropic_profile.md. The other
+# bot workflows have their schedules commented out, so this is the only scheduled bot run.
+#
+# Triggers. GitHub's cron is unreliable for this repository (it delivered about a fifth of the
+# scheduled firings upstream, with gaps of up to 3.5 hours; docs/operations.md "Scheduling
+# reliability"), and a tournament question is open for exactly 3 hours. So:
+#   - PRIMARY: an external cron-job.org job calls the workflow_dispatch API at :02, :17, :32 and
+#     :47 UTC with a fine-grained PAT (scripts/cronjob_dispatch_setup.py --profile
+#     anthropic_direct). workflow_dispatch events are not subject to the cron's dropping.
+#   - BACKSTOP: the cron below, five minutes after each dispatch, for when cron-job.org is down
+#     or its token has expired.
+#   - OPT-IN FALLBACK: the keep_coverage job at the bottom (a self-dispatch chain) runs only when
+#     the repository variable FORECAST_CHAIN_ENABLED is 'true'. It keeps a runner sleeping almost
+#     around the clock (~43,000 runner-minutes a month), which GitHub may treat as Actions abuse,
+#     so it is off by default.
+# Operator steps and the trade-offs: docs/anthropic_profile.md "Trigger reliability".
+on:
+  workflow_dispatch:
+  schedule:
+    # The backstop: every 15 minutes, off the hour and five minutes after each cron-job.org
+    # dispatch. A tournament question is open for exactly 3 hours and an unforecast one scores
+    # zero, so a dropped external dispatch must not leave a long gap. A run that finds no new
+    # question makes no LLM call, and the concurrency group below keeps runs from overlapping.
+    - cron: "7 * * * *"  # every hour at :07
+    - cron: "22 * * * *" # every hour at :22
+    - cron: "37 * * * *" # every hour at :37
+    - cron: "52 * * * *" # every hour at :52
+
+# One running and at most one pending run, whatever fires them (cron-job.org, the cron, a manual
+# dispatch, the opt-in chain), so two runs never forecast at once. When a dispatch and a cron
+# firing coincide, the second queues behind the first instead of starting a parallel run; it then
+# finds every question already forecast and spends nothing. cancel-in-progress stays false, so
+# no trigger can kill a run that is about to publish; GitHub only drops a run that has not
+# started yet when a third trigger queues behind it, and the newer one does the same work.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# Read-only by default, whatever the repository's own default is. forecast_job adds read access
+# to this repository's artifacts and the opt-in keep_coverage job alone adds the right to
+# dispatch; nothing here can write to the repository's contents.
+permissions:
+  contents: read
+
+
+# Daily job to run the simple forecast bot
+jobs:
+  forecast_job:
+    outputs:
+      title: ${{ steps.run_summary.outputs.title }}
+      started_epoch: ${{ steps.run_start.outputs.epoch }}
+    runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
+    # Backstop only; the per-step caps below are the real hang defense. Sized above the
+    # bot's OWN contract rather than off the measured distribution: constants.py caps a
+    # question at PER_QUESTION_WALL_CLOCK_DEADLINE (3510s) and reserves
+    # WALL_CLOCK_STACKING_MIN_BUDGET (90s) to publish — a 3600s cycle — and questions
+    # run concurrently (forecasting-tools gathers them), so 60 min is the longest a
+    # healthy run may legitimately need whatever it picked up. 80 = that 60 + the
+    # Playwright cap + setup + upload + margin. A cap at or below 60 would kill a
+    # slow-but-recovering run in the second it was about to publish, which is the
+    # forfeit we are trying to prevent. Worst job measured in the era: 11.3 min.
+    timeout-minutes: 80
+    # Least privilege for the job that holds the API keys: read the code, and read this
+    # repository's artifacts (the spend ledger's fallback copy below). Caches and artifact
+    # uploads use the runner's own token, not this one.
+    permissions:
+      contents: read
+      actions: read
+    steps: # sets up the steps that will be run in order
+      # Every step below carries its own timeout-minutes. The job cap is the wrong
+      # instrument for a hang: it fires late, it reports `cancelled` — indistinguishable
+      # from a concurrency eviction, which is how 2026-08-19's four wedges hid among the
+      # day's 54 evictions — and it cannot let a run continue past a step that is
+      # allowed to fail. Caps run 5x-100x the worst of 200 successful runs (checkout 4s,
+      # setup-uv 3s, uv sync 22s, Playwright 55s, upload 2s), so none can fire on a
+      # healthy run. Receipts: scratch/residual_2026-08-24/track_c_step_timings.json.
+      # The keep_coverage job spaces the chain from this instant, not from when it starts waiting.
+      - name: Record run start
+        id: run_start
+        timeout-minutes: 1
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+      # setup repository with all necessary dependencies - keep as is
+      - name: Check out repository
+        uses: actions/checkout@v5
+        timeout-minutes: 5
+      - uses: astral-sh/setup-uv@v7
+        timeout-minutes: 5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - name: Install dependencies
+        timeout-minutes: 10
+        run: uv sync --no-dev --frozen
+      # Chromium for gap-fill v2's rendered-fetch rung (playwright). --with-deps
+      # pulls the system libraries chromium needs on ubuntu runners. The loop
+      # degrades to plain fetch if the browser is missing, so this step is
+      # belt-and-suspenders rather than run-critical.
+      - name: Install Playwright Chromium
+        id: playwright_install
+        continue-on-error: true
+        # 2026-08-19: apt hung here on four runs after the Azure Ubuntu mirror failed
+        # over, each burning the full 300-min job cap while holding the concurrency
+        # group (18 of 24 hours; q45374 and q45375 forfeited). A kill costs nothing —
+        # the run proceeds with the rendered-fetch rung degraded to plain fetch, which
+        # is what continue-on-error already intends. 5 min is 5.5x the worst of 200
+        # healthy runs (55s, p50 24s); the 3 min shipped in 41ee30f was sized off an
+        # n=10 sample whose 34s max missed that tail.
+        timeout-minutes: 5
+        run: uv run --frozen --no-dev playwright install --with-deps chromium
+      - name: Warn if Playwright install failed
+        # No cap: a bash echo with no network and no subprocess cannot hang.
+        if: steps.playwright_install.outcome == 'failure'
+        run: echo "::warning title=Playwright install failed::Chromium install failed — gap-fill v2 rendered-fetch rung will degrade to plain fetch this run. Transient apt/CDN blips are common; investigate only if this recurs."
+      # --- Bot state that has to survive between runs (docs/anthropic_profile.md "Spend pacing") ---
+      # Two small files in bot_state/: ledger.json, the billing cycle's spend so far, which the
+      # bot paces its roster on; and attempts.json, how often each open question has been tried,
+      # which stops a question that keeps failing from being re-researched on every firing.
+      # Nothing persists on a hosted runner, so the directory travels in the Actions cache: a run
+      # that changed either file saves a new entry under a unique key, and every run restores the
+      # newest entry by prefix. A second copy goes out as an artifact and is fetched when the
+      # cache has none. Both files only ever grow within their window, and the bot keeps the
+      # larger value per cycle and per question, so a stale copy can never lower one. Every step
+      # here is allowed to fail: without the files the bot reads zero spend and zero attempts and
+      # behaves as it did before they existed.
+      - name: Restore the bot state
+        id: state_restore
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/restore@v5
+        with:
+          path: bot_state
+          key: bot-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            bot-state-
+      - name: Fetch the last uploaded bot state when the cache has none
+        if: ${{ steps.state_restore.outputs.cache-matched-key == '' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p bot_state
+          artifacts_url="repos/${GITHUB_REPOSITORY}/actions/artifacts?name=bot-state&per_page=100"
+          newest='[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .id // empty'
+          artifact_id="$(gh api "$artifacts_url" --jq "$newest")"
+          if [ -z "$artifact_id" ]; then
+            echo "No uploaded bot state found; the bot starts from the cache or from zero."
+            exit 0
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > bot_state/artifact.zip
+          for name in ledger attempts; do
+            if ! unzip -p bot_state/artifact.zip "${name}.json" > "bot_state/${name}.artifact.json"; then
+              rm -f "bot_state/${name}.artifact.json"
+            fi
+          done
+          rm -f bot_state/artifact.zip
+      - name: Note the bot state before the run
+        id: state_before
+        timeout-minutes: 1
+        run: echo "hash=${{ hashFiles('bot_state/ledger.json', 'bot_state/attempts.json') }}" >> "$GITHUB_OUTPUT"
+      - name: Run bot
+        id: run_bot
+        shell: bash
+        # Repo is public, so uploaded artifacts are effectively public. Log content
+        # (question URLs, predictions, degradation counters) is already public via
+        # Metaculus — acceptable, no redaction. A secret-leakage audit passed: no
+        # logger emits credentials; keys travel only in request headers.
+        # shell: bash yields `set -eo pipefail`, so the `python | tee` pipeline
+        # preserves the intentional sys.exit(1) degradation alert (cli.py ~L186);
+        # a bare `run:` (bash -e, no pipefail) would swallow it as tee's exit 0.
+        # Cap at the bot's own contract (see the job cap above): 60 min is the longest
+        # a healthy run may legitimately need, and 70 leaves headroom for the question
+        # fetch, the identity preflight and the publish retries. A kill here FAILS the
+        # step rather than cancelling the job, so the always() upload below still ships
+        # the partial log — the observability the 2026-08-06 streak had none of.
+        timeout-minutes: 70
+        run: |
+          mkdir -p run_logs
+          uv run --frozen --no-dev python main.py 2>&1 | tee "run_logs/run_${GITHUB_RUN_ID}_$(date -u +%Y%m%dT%H%M%SZ).log"
+        # this reads the environment variables from the github repository.
+        # Store under Settings --> Secrets and variables --> Actions
+        env:
+          # Unbuffered stdout/stderr so log lines stream in real time and nothing
+          # is lost if the run crashes before a buffer flush.
+          PYTHONUNBUFFERED: '1'
+          FORECAST_RUN_STATUS_PATH: run_logs/status.json
+          # The profile switch: every LLM role on the Anthropic API, no OpenRouter.
+          ROSTER_PROFILE: anthropic_direct
+          # Required: Metaculus bot token and an Anthropic Console API key.
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          PERSONAL_ANT_KEY: ${{ secrets.PERSONAL_ANT_KEY }}
+          # Required: AskNews (free for Metaculus bot makers), the primary news source.
+          # Either ASKNEWS_API_KEY or the ASKNEWS_CLIENT_ID + ASKNEWS_SECRET pair; the key wins when both are set.
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          ASKNEWS_MAX_CONCURRENCY: '1'
+          ASKNEWS_MAX_RPS: '0.2'
+          # Optional: an unset FRED key degrades the financial provider to yfinance only.
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          # No Metaculus-donated OpenRouter key exists in this setup.
+          DONATED_OPENROUTER_KEY_ENABLED: 'false'
+          # Per-run question cap: at most this many new questions per run, soonest to close
+          # first; the rest wait for the next run (logged as QUESTION_CAP_FORFEIT). Metaculus
+          # says 5 or fewer questions are usually open at once, so 6 clears a normal backlog
+          # in one run while still bounding a burst.
+          MAX_QUESTIONS_PER_RUN: '6'
+          # Spend pacing: when the cycle's spend is ahead of the pro-rated budget the run drops
+          # Fable, then Opus, then web search, so the credits last the cycle. 95 leaves a margin
+          # under $100 of credits because the ledger reads a little under the invoice. Change
+          # either value with a repository variable, no commit needed; BUDGET_CYCLE_START_DAY is
+          # the day of the month the credits renew (the 5th for this account's Max plan).
+          MONTHLY_BUDGET_USD: ${{ vars.MONTHLY_BUDGET_USD || '95' }}
+          BUDGET_CYCLE_START_DAY: ${{ vars.BUDGET_CYCLE_START_DAY || '5' }}
+          SPEND_LEDGER_PATH: bot_state/ledger.json
+          # Attempt memory: a question is tried at most QUESTION_MAX_ATTEMPTS times (3 when unset),
+          # at least 40 minutes apart, so one that keeps failing costs a bounded amount of research.
+          QUESTION_ATTEMPTS_PATH: bot_state/attempts.json
+          # Disable litellm's aiohttp transport (litellm #14895); same pin as the
+          # tournament workflow and metaculus_bot/__init__.py.
+          DISABLE_AIOHTTP_TRANSPORT: 'true'
+          # OFF: each needs an OpenAI, Google or Exa key. The profile forces these off in
+          # code as well (constants.ANTHROPIC_DIRECT_FORCED_OFF_FLAGS); set here for clarity.
+          NATIVE_SEARCH_ENABLED: 'false'
+          # ON: Claude with Anthropic's server-side web search tool fills the native_search
+          # slot (profile only; $0.04 to $0.09 a question on Haiku at 3 searches, and about $0.21
+          # at 6 because the turn then crosses Haiku's 100K-token price tier; docs/anthropic_profile.md).
+          # ANTHROPIC_SEARCH_MODEL, ANTHROPIC_SEARCH_MAX_USES and ANTHROPIC_SEARCH_TOOL_VERSION
+          # tune it; ANTHROPIC_DIRECT_FABLE_EFFORT (low/medium/high) trades Fable's cost for depth.
+          ANTHROPIC_SEARCH_ENABLED: 'true'
+          # ON: the Sonnet forecaster reads the raw AskNews articles instead of the shared briefing,
+          # so one misreading in the briefing does not mislead all three Claude members alike.
+          # About +$0.01 to +$0.05 a question; 'false' restores one shared bundle for everyone.
+          RAW_NEWS_FORECASTER_ENABLED: 'true'
+          GEMINI_SEARCH_ENABLED: 'false'
+          GAP_FILL_ENABLED: 'false'
+          GAP_FILL_V2_ENABLED: 'false'
+          RESOLUTION_SOURCE_URL_CONTEXT_ENABLED: 'false'
+          # ON: keyless or free, with their LLM stages on Claude Haiku.
+          FINANCIAL_DATA_ENABLED: 'true'
+          PREDICTION_MARKETS_ENABLED: 'true'
+          RESOLUTION_SOURCE_ENABLED: 'true'
+          TS_ANCHOR_ENABLED: 'true'
+          TS_ANCHOR_CHART_ENABLED: 'false'
+          PROBABILISTIC_TOOLS_ENABLED: 'false'
+          PROBABILISTIC_TOOLS_TYPES: 'binary,multiple_choice'
+          # Stacking stays off (it reaches OpenAI native search); forced off in code too.
+          NUMERIC_STACKING_ENABLED: 'false'
+          BINARY_STACKING_ENABLED: 'false'
+          MC_STACKING_ENABLED: 'false'
+          OPENAI_AGENTS_DISABLE_TRACING: 'true'
+          PERSIST_RESEARCH_ENABLED: 'true'
+          RAW_RESEARCH_LOG_ENABLED: 'true'
+      # Saved only when the run changed a file (the bot leaves both alone otherwise), so the cache
+      # gains one small entry per run that did something, not one per poll.
+      - name: Save the bot state
+        if: ${{ always() && hashFiles('bot_state/ledger.json', 'bot_state/attempts.json') != steps.state_before.outputs.hash }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/save@v5
+        with:
+          path: bot_state
+          key: bot-state-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload the bot state
+        if: ${{ always() && hashFiles('bot_state/ledger.json', 'bot_state/attempts.json') != steps.state_before.outputs.hash }}
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v7
+        with:
+          name: bot-state
+          path: |
+            bot_state/ledger.json
+            bot_state/attempts.json
+          retention-days: 60
+          if-no-files-found: ignore
+      - name: Upload research outputs
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v7
+        with:
+          name: research-${{ github.run_id }}
+          path: |
+            research_outputs/
+            run_logs/
+          retention-days: 90
+          if-no-files-found: ignore
+      - name: Explain run outcome
+        id: run_summary
+        if: always()
+        timeout-minutes: 5
+        run: |
+          if [ -f scripts/forecast_run_summary.py ]; then
+            python3 scripts/forecast_run_summary.py --status run_logs/status.json
+          else
+            echo 'Forecast status unknown: checkout/setup failed; no source, model, or publication evidence.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'title=Forecast status unknown; checkout/setup failed' >> "$GITHUB_OUTPUT"
+            echo '::error title=Forecast status unavailable::Checkout/setup failed before the summary renderer was available.'
+            exit 1
+          fi
+        env:
+          FORECAST_JOB_STATUS: ${{ job.status }}
+          BOT_STEP_OUTCOME: ${{ steps.run_bot.outcome }}
+          PLAYWRIGHT_STEP_OUTCOME: ${{ steps.playwright_install.outcome }}
+
+  report_status:
+    name: ${{ needs.forecast_job.outputs.title || 'Forecast status unknown; check setup or cancellation' }}
+    needs: forecast_job
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report forecasting result
+        timeout-minutes: 1
+        env:
+          FORECAST_RESULT: ${{ needs.forecast_job.result }}
+          STATUS_TITLE: ${{ needs.forecast_job.outputs.title || 'Forecast status unknown; check setup or cancellation' }}
+        run: |
+          printf '%s\n' "$STATUS_TITLE" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Forecasting job: %s\n' "$FORECAST_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$FORECAST_RESULT" != "success" ]; then
+            echo "::error title=Forecasting run failed::See the forecasting job summary for source, model, and publication evidence."
+            exit 1
+          fi
+
+  # OPT-IN fallback, off by default: the self-dispatch chain (scripts/forecast_chain.py). It runs
+  # only when the repository variable FORECAST_CHAIN_ENABLED is 'true', for a fork that cannot use
+  # cron-job.org. It waits until FORECAST_CHAIN_INTERVAL_MINUTES after the bot job started, then
+  # starts this workflow again. It holds the concurrency group while it waits, so the chain starts
+  # at most as many bot runs an hour as the cron asks for, and it stops without dispatching when
+  # another run is already queued (that run takes over).
+  #   - Cost and risk: a standard runner sleeps for most of every interval, about 43,000
+  #     runner-minutes a month. Free on a public repository, but a runner held asleep around the
+  #     clock may be treated as Actions abuse; the cron-job.org dispatcher has no such cost.
+  #   - always(): a failed or timed-out bot run must not break the chain. Cancelling a run by hand
+  #     while this job waits does stop it, until the next delivered trigger.
+  #   - Off switch: delete the variable or set it to anything but 'true', or disable the workflow.
+  keep_coverage:
+    name: Keep coverage (start the next run)
+    needs: forecast_job
+    if: ${{ always() && vars.FORECAST_CHAIN_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    # The wait is at most 30 minutes (the script clamps the interval); 45 covers it plus the
+    # dispatch retries. Everything this job does is sleep and a handful of GitHub API calls.
+    timeout-minutes: 45
+    # The only job with a write scope, and only to Actions.
+    permissions:
+      actions: write # start the next run; re-enable the workflow after an inactivity disable
+      contents: read # fetch the script
+    steps:
+      - name: Fetch the chain script
+        uses: actions/checkout@v5
+        timeout-minutes: 5
+        with:
+          sparse-checkout: scripts/forecast_chain.py
+          sparse-checkout-cone-mode: false
+      - name: Wait for the next slot, then start the next run
+        timeout-minutes: 40
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORECAST_CHAIN_ENABLED: ${{ vars.FORECAST_CHAIN_ENABLED }}
+          FORECAST_CHAIN_INTERVAL_MINUTES: ${{ vars.FORECAST_CHAIN_INTERVAL_MINUTES || '15' }}
+          FORECAST_CHAIN_WORKFLOW_FILE: run_bot_on_tournament_anthropic.yaml
+          FORECAST_CHAIN_RUN_STARTED_EPOCH: ${{ needs.forecast_job.outputs.started_epoch }}
+        run: python3 scripts/forecast_chain.py

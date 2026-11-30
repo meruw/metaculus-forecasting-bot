@@ -1435,6 +1435,14 @@ hour, while a delivered run that finds nothing new spends nothing because cli pi
 re-spend guard on. The delivered runs also cluster inside good hours, so more cron entries
 buy less than independent drops would imply and cannot cover a multi-hour blackout.
 
+The anthropic_direct workflow (`run_bot_on_tournament_anthropic.yaml`) uses the same external
+dispatcher, as a single job created with `make cronjob_dispatch_setup ARGS="--profile
+anthropic_direct --repo <owner>/<name>"` that fires at :02, :17, :32 and :47, with its cron as the
+backstop. Its self-dispatch chain (the run's own `GITHUB_TOKEN` starting the next run) is now opt-in
+via `FORECAST_CHAIN_ENABLED=true`, because it keeps a runner asleep around the clock. Setup steps and
+trade-offs: docs/anthropic_profile.md "Trigger reliability". The rest of this section describes the
+dispatcher as the OpenRouter workflows use it.
+
 The fix is an external dispatcher, because `workflow_dispatch` events are not subject to
 schedule dropping, and it went live on 2026-09-09: three cron-job.org jobs call GitHub's
 workflow-dispatch REST endpoint twice an hour, one job per bot workflow. Job 8417341

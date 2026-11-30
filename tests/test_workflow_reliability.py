@@ -28,6 +28,7 @@ shipped exactly that inversion, a 60-minute job cap over a 3600-second contract.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ from metaculus_bot.constants import (
     TIME_BUDGET_FAST_PATH_THRESHOLD,
     WALL_CLOCK_STACKING_MIN_BUDGET,
 )
+from scripts import cronjob_dispatch_setup, forecast_chain
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _WORKFLOW_DIR = _REPO_ROOT / ".github" / "workflows"
@@ -50,6 +52,15 @@ _WORKFLOW_DIR = _REPO_ROOT / ".github" / "workflows"
 _ALL_WORKFLOWS = sorted(p.relative_to(_REPO_ROOT).as_posix() for p in _WORKFLOW_DIR.glob("*.y*ml"))
 _BOT_WORKFLOWS = sorted(p.relative_to(_REPO_ROOT).as_posix() for p in _WORKFLOW_DIR.glob("*bot*.y*ml"))
 _NON_BOT_WORKFLOWS = sorted(set(_ALL_WORKFLOWS) - set(_BOT_WORKFLOWS))
+# The ROSTER_PROFILE=anthropic_direct workflow (docs/anthropic_profile.md): Anthropic, AskNews, FRED and
+# Metaculus keys only, so it deliberately carries neither the donated OpenRouter key nor the paid
+# Gemini url_context rung; TestAnthropicDirectWorkflow pins that instead.
+_ANTHROPIC_DIRECT_WORKFLOW = ".github/workflows/run_bot_on_tournament_anthropic.yaml"
+_OPENROUTER_BOT_WORKFLOWS = [p for p in _BOT_WORKFLOWS if p != _ANTHROPIC_DIRECT_WORKFLOW]
+# The opt-in self-dispatch chain job (scripts/forecast_chain.py), which only the anthropic_direct
+# workflow carries: it sleeps and calls the GitHub API, so its cap answers to the chain interval and
+# not to the bot's per-question contract. TestSelfDispatchChain pins it.
+_CHAIN_JOB = "keep_coverage"
 
 # Steps that provably cannot hang, so a cap would be noise: no network, no subprocess.
 _UNCAPPED_BY_DESIGN = {"Warn if Playwright install failed"}
@@ -122,6 +133,7 @@ class TestEveryJobIsCapped:
             ".github/workflows/run_bot_on_metaculus_cup.yaml",
             ".github/workflows/run_bot_on_minibench.yaml",
             ".github/workflows/run_bot_on_tournament.yaml",
+            ".github/workflows/run_bot_on_tournament_anthropic.yaml",
             ".github/workflows/test_bot.yaml",
             ".github/workflows/test_bot_basic.yaml",
         ]
@@ -223,7 +235,13 @@ class TestRunBotCapRespectsTheBotsOwnContract:
         # hid: test_bot_basic sat at 60 while the other four sat at 300, so the one file
         # whose cap was BELOW the bot's own contract looked like the conservative one.
         caps = {
-            rel_path: sorted({job["timeout-minutes"] for job in _workflow(rel_path)["jobs"].values()})
+            rel_path: sorted(
+                {
+                    job["timeout-minutes"]
+                    for job_name, job in _workflow(rel_path)["jobs"].items()
+                    if job_name != _CHAIN_JOB
+                }
+            )
             for rel_path in _BOT_WORKFLOWS
         }
         distinct = {tuple(value) for value in caps.values()}
@@ -303,13 +321,9 @@ class TestScheduledBotCadence:
     def test_the_scheduled_bot_set_is_what_we_think_it_is(self) -> None:
         # Derived from the files, then pinned: the two test workflows are dispatch-only
         # (spending is the operator's choice), and a new cron on one of them would show up
-        # here rather than silently starting to publish on a schedule.
-        assert sorted(self.scheduled) == [
-            ".github/workflows/run_bot_on_mantic.yaml",
-            ".github/workflows/run_bot_on_metaculus_cup.yaml",
-            ".github/workflows/run_bot_on_minibench.yaml",
-            ".github/workflows/run_bot_on_tournament.yaml",
-        ]
+        # here rather than silently starting to publish on a schedule. In the anthropic_direct
+        # fork every other bot workflow has its schedule commented out (docs/anthropic_profile.md).
+        assert sorted(self.scheduled) == [_ANTHROPIC_DIRECT_WORKFLOW]
 
     def test_every_scheduled_bot_workflow_is_hourly_and_off_the_hour(self) -> None:
         for rel_path, crons in self.scheduled.items():
@@ -354,6 +368,8 @@ class TestScheduledBotCadence:
         (docs/operations.md "Scheduling reliability"). Two crons at :17/:47 would have forfeited
         roughly half of all one-hour questions and given the :47 pickup only the fast path.
         """
+        if self.mantic_rel_path not in self.scheduled:
+            pytest.skip(f"{self.mantic_rel_path} has no schedule (disabled in the anthropic_direct fork)")
         minutes = sorted(int(cron.split()[0]) for cron in self.scheduled[self.mantic_rel_path])
         last_full_path_minute = (
             self._MANTIC_WINDOW_SECONDS - PUBLISH_RESERVE_SECONDS - TIME_BUDGET_FAST_PATH_THRESHOLD
@@ -428,7 +444,7 @@ class TestPaidUrlContextRungIsArmedInEveryBotWorkflow:
         assert len(bot_steps) == 1, f"expected exactly one step invoking main.py, got {len(bot_steps)}"
         return bot_steps[0].get("env") or {}
 
-    @pytest.mark.parametrize("rel_path", _BOT_WORKFLOWS)
+    @pytest.mark.parametrize("rel_path", _OPENROUTER_BOT_WORKFLOWS)
     def test_the_flag_is_on_in_the_bot_step(self, rel_path: str) -> None:
         env = self._bot_step_env(_workflow(rel_path))
         assert env.get("RESOLUTION_SOURCE_URL_CONTEXT_ENABLED") == "true", (
@@ -437,7 +453,7 @@ class TestPaidUrlContextRungIsArmedInEveryBotWorkflow:
             "workflows have on"
         )
 
-    @pytest.mark.parametrize("rel_path", _BOT_WORKFLOWS)
+    @pytest.mark.parametrize("rel_path", _OPENROUTER_BOT_WORKFLOWS)
     def test_the_key_the_rung_bills_to_is_wired_in_the_same_step(self, rel_path: str) -> None:
         env = self._bot_step_env(_workflow(rel_path))
         assert "secrets." in str(env.get("GOOGLE_API_KEY", "")), (
@@ -445,6 +461,319 @@ class TestPaidUrlContextRungIsArmedInEveryBotWorkflow:
             "step, so every admitted read would be a no_api_key skip and the run would read in the "
             "archive exactly like one with the flag off"
         )
+
+
+class TestAnthropicDirectWorkflow:
+    """The anthropic_direct workflow runs the tournament on Anthropic, AskNews, FRED and Metaculus keys only.
+
+    Raw text for the secret checks, for the same reason as ``TestFetchDiagnosticCannotSpend``: a
+    secret can arrive as job env, step env or an inline expression. Guide: docs/anthropic_profile.md.
+    """
+
+    _ALLOWED_SECRETS = frozenset(
+        {
+            "METACULUS_TOKEN",
+            "PERSONAL_ANT_KEY",
+            "ASKNEWS_API_KEY",
+            "ASKNEWS_CLIENT_ID",
+            "ASKNEWS_SECRET",
+            "FRED_API_KEY",
+        }
+    )
+
+    @property
+    def raw(self) -> str:
+        return (_REPO_ROOT / _ANTHROPIC_DIRECT_WORKFLOW).read_text()
+
+    @property
+    def bot_env(self) -> dict[str, Any]:
+        return TestPaidUrlContextRungIsArmedInEveryBotWorkflow._bot_step_env(_workflow(_ANTHROPIC_DIRECT_WORKFLOW))
+
+    def test_it_wires_only_the_profile_secrets(self) -> None:
+        wired = set(re.findall(r"secrets\.([A-Za-z0-9_]+)", self.raw))
+        assert wired == self._ALLOWED_SECRETS, f"unexpected secrets {sorted(wired - self._ALLOWED_SECRETS)}"
+
+    def test_it_selects_the_profile_and_tournament_mode(self) -> None:
+        env = self.bot_env
+        assert env["ROSTER_PROFILE"] == "anthropic_direct"
+        assert env["DONATED_OPENROUTER_KEY_ENABLED"] == "false"
+        assert "--mode" not in self.raw  # main.py's default mode is the tournament
+
+    def test_vendor_research_is_off_and_keyless_research_on(self) -> None:
+        env = self.bot_env
+        for flag in (
+            "NATIVE_SEARCH_ENABLED",
+            "GEMINI_SEARCH_ENABLED",
+            "GAP_FILL_ENABLED",
+            "GAP_FILL_V2_ENABLED",
+            "RESOLUTION_SOURCE_URL_CONTEXT_ENABLED",
+            "NUMERIC_STACKING_ENABLED",
+            "BINARY_STACKING_ENABLED",
+            "MC_STACKING_ENABLED",
+        ):
+            assert env[flag] == "false", flag
+        for flag in ("FINANCIAL_DATA_ENABLED", "PREDICTION_MARKETS_ENABLED", "RESOLUTION_SOURCE_ENABLED"):
+            assert env[flag] == "true", flag
+
+    def test_it_caps_questions_per_run(self) -> None:
+        # Exactly 6: Metaculus says 5 or fewer questions are usually open at once, and the cap is
+        # also the largest burst one run can spend. A different value is a cost-gate decision.
+        assert self.bot_env["MAX_QUESTIONS_PER_RUN"] == "6"
+
+    def test_web_search_is_on_and_openai_native_search_stays_off(self) -> None:
+        env = self.bot_env
+        assert env["ANTHROPIC_SEARCH_ENABLED"] == "true"
+        assert env["NATIVE_SEARCH_ENABLED"] == "false"
+
+    def test_one_forecaster_reads_the_raw_news(self) -> None:
+        # Input diversity for a single-vendor roster; 'false' restores one shared bundle.
+        assert self.bot_env["RAW_NEWS_FORECASTER_ENABLED"] == "true"
+
+    def test_it_fires_often_enough_for_a_three_hour_question_window(self) -> None:
+        """Four offsets an hour. GitHub delivered about a fifth of this repository's scheduled
+        firings upstream, with gaps of up to 3.5 hours (docs/operations.md "Scheduling
+        reliability"), against a question window of exactly 3 hours."""
+        minutes = sorted(int(cron.split()[0]) for cron in TestScheduledBotCadence._schedule(_ANTHROPIC_DIRECT_WORKFLOW))
+        assert len(minutes) >= 4, minutes
+        gaps = [later - earlier for earlier, later in zip(minutes, [*minutes[1:], minutes[0] + 60], strict=True)]
+        assert max(gaps) <= 15, f"cron minutes {minutes} leave a {max(gaps)}-minute hole"
+
+
+class TestBotStateSurvivesBetweenRuns:
+    """The spend ledger and the attempt memory live in ``bot_state/`` and travel through the Actions cache.
+
+    A hosted runner keeps nothing between runs, so pacing and the attempt cap are only as good as
+    this plumbing. Two properties matter: the files reach the bot and get back out, and none of
+    the plumbing can stop a forecast (every state step may fail, and without the files the bot
+    reads zero spend and zero attempts).
+    """
+
+    _STATE_STEPS = (
+        "Restore the bot state",
+        "Fetch the last uploaded bot state when the cache has none",
+        "Save the bot state",
+        "Upload the bot state",
+    )
+
+    @property
+    def workflow(self) -> dict[str, Any]:
+        return _workflow(_ANTHROPIC_DIRECT_WORKFLOW)
+
+    def _step(self, name: str) -> dict[str, Any]:
+        return _named_step(self.workflow, name)
+
+    def test_the_bot_is_told_where_both_files_live(self) -> None:
+        env = TestPaidUrlContextRungIsArmedInEveryBotWorkflow._bot_step_env(self.workflow)
+        assert env["SPEND_LEDGER_PATH"] == "bot_state/ledger.json"
+        assert env["QUESTION_ATTEMPTS_PATH"] == "bot_state/attempts.json"
+
+    def test_pacing_is_on_with_a_budget_under_the_credits(self) -> None:
+        env = TestPaidUrlContextRungIsArmedInEveryBotWorkflow._bot_step_env(self.workflow)
+        assert env["MONTHLY_BUDGET_USD"] == "${{ vars.MONTHLY_BUDGET_USD || '95' }}"
+        assert env["BUDGET_CYCLE_START_DAY"] == "${{ vars.BUDGET_CYCLE_START_DAY || '5' }}"
+
+    def test_no_state_step_can_fail_the_run(self) -> None:
+        for name in self._STATE_STEPS:
+            step = self._step(name)
+            assert step.get("continue-on-error") is True, f"{name!r} must not be able to stop a forecast"
+
+    def test_restore_and_save_agree_on_the_path_and_the_key_family(self) -> None:
+        # actions/cache versions an entry by its path input, so a mismatch restores nothing, silently.
+        restore = self._step("Restore the bot state")["with"]
+        save = self._step("Save the bot state")["with"]
+        assert restore["path"] == save["path"] == "bot_state"
+        assert restore["key"] == save["key"] == "bot-state-${{ github.run_id }}-${{ github.run_attempt }}"
+        assert restore["restore-keys"].strip() == "bot-state-", "the newest entry is found by prefix"
+
+    def test_the_state_brackets_the_bot_run(self) -> None:
+        names = [_step_label(step) for step in self.workflow["jobs"]["forecast_job"]["steps"]]
+        order = [names.index(name) for name in (*self._STATE_STEPS[:2], "Run bot", *self._STATE_STEPS[2:])]
+        assert order == sorted(order)
+
+    def test_a_copy_is_saved_only_when_the_run_changed_a_file_and_even_if_it_failed(self) -> None:
+        changed = "hashFiles('bot_state/ledger.json', 'bot_state/attempts.json') != steps.state_before.outputs.hash"
+        for name in ("Save the bot state", "Upload the bot state"):
+            condition = self._step(name)["if"]
+            assert "always()" in condition, f"{name!r}: a red run spent money too"
+            assert changed in condition, f"{name!r}: an idle poll must not add a cache entry"
+        assert (
+            "hashFiles('bot_state/ledger.json', 'bot_state/attempts.json')"
+            in self._step("Note the bot state before the run")["run"]
+        )
+
+    def test_the_fallback_copy_is_the_artifact_the_run_uploads(self) -> None:
+        upload = self._step("Upload the bot state")["with"]
+        fetch = self._step("Fetch the last uploaded bot state when the cache has none")
+        assert upload["name"] == "bot-state"
+        assert "artifacts?name=bot-state&" in fetch["run"]
+        assert "cache-matched-key == ''" in fetch["if"]
+        # Fetched beside the primary files under the sibling names the bot merges (state_files).
+        assert '"bot_state/${name}.artifact.json"' in fetch["run"]
+        assert upload["retention-days"] >= 31, "the fallback must outlive a billing cycle"
+
+    def test_the_bot_job_holds_a_read_only_token(self) -> None:
+        # The job with the API keys: read the code, read this repository's artifacts, nothing else.
+        assert self.workflow["permissions"] == {"contents": "read"}
+        assert self.workflow["jobs"]["forecast_job"]["permissions"] == {"contents": "read", "actions": "read"}
+
+    def test_the_other_bot_workflows_keep_no_state(self) -> None:
+        for rel_path in _OPENROUTER_BOT_WORKFLOWS:
+            assert "bot_state" not in (_REPO_ROOT / rel_path).read_text(), rel_path
+
+
+class TestAnthropicDirectTriggers:
+    """cron-job.org is the anthropic_direct workflow's primary trigger and the GitHub cron its backstop.
+
+    GitHub delivered about a fifth of the scheduled firings upstream, with gaps longer than the
+    3-hour question window; workflow_dispatch events are not dropped that way. The external job
+    (scripts/cronjob_dispatch_setup.py, profile anthropic_direct) fires a few minutes ahead of each
+    backstop cron entry, so when GitHub does deliver the cron, the dispatched run already holds the
+    concurrency group and the cron run queues behind it instead of running alongside it.
+    """
+
+    @property
+    def workflow(self) -> dict[str, Any]:
+        return _workflow(_ANTHROPIC_DIRECT_WORKFLOW)
+
+    @property
+    def dispatch_minutes(self) -> list[int]:
+        jobs = cronjob_dispatch_setup.JOB_SETS[cronjob_dispatch_setup.PROFILE_ANTHROPIC_DIRECT]
+        assert [job.workflow_file for job in jobs] == [Path(_ANTHROPIC_DIRECT_WORKFLOW).name]
+        return sorted(minute for job in jobs for minute in job.minutes)
+
+    @property
+    def cron_minutes(self) -> list[int]:
+        return sorted(int(cron.split()[0]) for cron in TestScheduledBotCadence._schedule(_ANTHROPIC_DIRECT_WORKFLOW))
+
+    def test_the_external_job_dispatches_this_workflow_four_times_an_hour(self) -> None:
+        assert self.dispatch_minutes == [2, 17, 32, 47]
+
+    def test_the_cron_backstop_never_fires_on_a_dispatch_minute(self) -> None:
+        assert not set(self.cron_minutes) & set(self.dispatch_minutes), (
+            "a cron entry on a dispatch minute starts two runs at the same instant; the backstop belongs "
+            "a few minutes after each dispatch"
+        )
+
+    def test_every_cron_entry_trails_a_dispatch_by_a_few_minutes(self) -> None:
+        # The dispatched run is then already running when the cron run arrives: the cron run queues
+        # behind it, finds nothing new and spends nothing.
+        assert len(self.cron_minutes) == len(self.dispatch_minutes)
+        for dispatch, cron in zip(self.dispatch_minutes, self.cron_minutes, strict=True):
+            assert 0 < cron - dispatch < 15, (dispatch, cron)
+
+    def test_coinciding_triggers_queue_and_never_cancel_a_running_run(self) -> None:
+        # One concurrency group for every trigger, so a dispatch and a cron firing never run at once;
+        # with cancel-in-progress a late trigger would kill a run that is about to publish.
+        concurrency = self.workflow["concurrency"]
+        assert concurrency == {"group": "${{ github.workflow }}", "cancel-in-progress": False}
+        for job_name, job in self.workflow["jobs"].items():
+            assert "concurrency" not in job, f"{job_name} must not leave the workflow-level group"
+
+    def test_the_header_names_cron_job_org_as_the_primary_trigger(self) -> None:
+        header = (_REPO_ROOT / _ANTHROPIC_DIRECT_WORKFLOW).read_text(encoding="utf-8").split("\non:", 1)[0]
+        assert "PRIMARY: an external cron-job.org job" in header
+        assert "BACKSTOP: the cron below" in header
+        assert "FORECAST_CHAIN_ENABLED is 'true'" in header
+
+
+class TestSelfDispatchChain:
+    """The anthropic_direct workflow's OPT-IN fallback: each run starts the next one.
+
+    Off unless the repository variable ``FORECAST_CHAIN_ENABLED`` is ``true``: the waiting job keeps a
+    runner asleep almost around the clock (about 43,000 runner-minutes a month), which risks being
+    treated as Actions abuse, and cron-job.org covers the same gap without it. When opted in, the
+    ``keep_coverage`` job waits for the next slot and dispatches the same workflow with the run's own
+    ``GITHUB_TOKEN``. These pins are the properties that keep that off by default, from running away,
+    from spending, and from silently not running at all. The decision logic is pinned in
+    tests/test_forecast_chain.py.
+    """
+
+    @property
+    def workflow(self) -> dict[str, Any]:
+        return _workflow(_ANTHROPIC_DIRECT_WORKFLOW)
+
+    @property
+    def job(self) -> dict[str, Any]:
+        return self.workflow["jobs"][_CHAIN_JOB]
+
+    @property
+    def chain_step(self) -> dict[str, Any]:
+        return _named_step(self.workflow, "Wait for the next slot, then start the next run")
+
+    def test_only_the_anthropic_direct_workflow_chains(self) -> None:
+        # Every chained run is a bot run, so adding the job to another workflow is a cost-gate
+        # decision (AGENTS.md), not a copy-paste.
+        chained = [rel for rel in _ALL_WORKFLOWS if _CHAIN_JOB in _workflow(rel)["jobs"]]
+        assert chained == [_ANTHROPIC_DIRECT_WORKFLOW]
+
+    def test_the_workflow_can_be_dispatched_and_keeps_its_cron_backstop(self) -> None:
+        parsed: Any = self.workflow
+        triggers = parsed.get("on") or parsed.get(True)
+        assert "workflow_dispatch" in triggers, "cron-job.org and the chain start runs through workflow_dispatch"
+        assert triggers.get("schedule"), "the cron is the backstop for a dropped dispatch or a broken chain"
+
+    def test_runs_are_serialized_and_a_running_one_is_never_cancelled(self) -> None:
+        # One running plus one pending run is the bound on the chain, whatever fires it. With
+        # cancel-in-progress a dispatch would kill the bot run that is about to publish.
+        concurrency = self.workflow["concurrency"]
+        assert concurrency["group"] == "${{ github.workflow }}"
+        assert concurrency["cancel-in-progress"] is False
+        for job_name, job in self.workflow["jobs"].items():
+            assert "concurrency" not in job, f"{job_name} must not leave the workflow-level group"
+
+    def test_the_chain_is_off_unless_the_operator_opts_in(self) -> None:
+        # An unset variable reads as '' in an expression, so only an explicit 'true' starts the job.
+        condition = self.job["if"]
+        assert condition == "${{ always() && vars.FORECAST_CHAIN_ENABLED == 'true' }}"
+        assert "!= 'false'" not in condition, "the old opt-out form ran the chain by default"
+
+    def test_the_chain_survives_a_failed_bot_run_once_opted_in(self) -> None:
+        assert self.job["needs"] == "forecast_job"
+        assert "always()" in self.job["if"], "a failed or timed-out bot run must still start the next one"
+
+    def test_the_job_token_can_dispatch_and_nothing_more(self) -> None:
+        # An explicit block, so the chain does not depend on the fork's default token setting
+        # (read-only on new repositories) and holds no write scope beyond Actions.
+        assert self.job["permissions"] == {"actions": "write", "contents": "read"}
+
+    def test_only_the_chain_job_may_dispatch(self) -> None:
+        workflow = self.workflow
+        assert workflow["permissions"] == {"contents": "read"}
+        for job_name, job in workflow["jobs"].items():
+            if job_name == _CHAIN_JOB:
+                continue
+            assert job.get("permissions", {}).get("actions") != "write", f"{job_name} must not hold actions: write"
+
+    def test_the_job_cannot_spend_or_publish(self) -> None:
+        rendered = str(self.job)
+        assert "secrets." not in rendered
+        assert "main.py" not in rendered
+        assert self.chain_step["env"]["GH_TOKEN"] == "${{ github.token }}"
+        assert self.chain_step["run"] == "python3 scripts/forecast_chain.py"
+
+    def test_it_dispatches_its_own_workflow_file(self) -> None:
+        assert self.chain_step["env"]["FORECAST_CHAIN_WORKFLOW_FILE"] == Path(_ANTHROPIC_DIRECT_WORKFLOW).name
+
+    def test_the_wait_is_measured_from_the_bot_jobs_start(self) -> None:
+        forecast = self.workflow["jobs"]["forecast_job"]
+        assert forecast["steps"][0]["id"] == "run_start", "the start must be recorded before anything can fail"
+        assert forecast["outputs"]["started_epoch"] == "${{ steps.run_start.outputs.epoch }}"
+        assert (
+            self.chain_step["env"]["FORECAST_CHAIN_RUN_STARTED_EPOCH"]
+            == "${{ needs.forecast_job.outputs.started_epoch }}"
+        )
+
+    def test_the_caps_clear_the_longest_wait_the_script_allows(self) -> None:
+        longest_wait_s = forecast_chain.MAX_INTERVAL_MINUTES * 60 + sum(forecast_chain.DISPATCH_BACKOFFS_SECONDS)
+        step_cap_s = self.chain_step["timeout-minutes"] * 60
+        assert step_cap_s > longest_wait_s + 5 * 60, "the step cap would kill a link before it dispatched"
+        assert self.job["timeout-minutes"] > self.chain_step["timeout-minutes"]
+
+    def test_the_default_interval_starts_no_more_runs_than_the_cron_asks_for(self) -> None:
+        crons = TestScheduledBotCadence._schedule(_ANTHROPIC_DIRECT_WORKFLOW)
+        assert "|| '15'" in self.chain_step["env"]["FORECAST_CHAIN_INTERVAL_MINUTES"]
+        assert forecast_chain.DEFAULT_INTERVAL_MINUTES == 15
+        assert len(crons) >= 60 // forecast_chain.DEFAULT_INTERVAL_MINUTES
 
 
 class TestManticWorkflowSpendsOnlyPersonalKeys:
@@ -496,7 +825,9 @@ class TestManticWorkflowSpendsOnlyPersonalKeys:
             "tournament with no METACULUS_TOKEN and publish nothing"
         )
 
-    @pytest.mark.parametrize("rel_path", [p for p in _BOT_WORKFLOWS if not p.endswith("run_bot_on_mantic.yaml")])
+    @pytest.mark.parametrize(
+        "rel_path", [p for p in _OPENROUTER_BOT_WORKFLOWS if not p.endswith("run_bot_on_mantic.yaml")]
+    )
     def test_every_metaculus_bot_workflow_still_wires_the_donated_key(self, rel_path: str) -> None:
         raw = (_REPO_ROOT / rel_path).read_text()
         assert f"{self._DONATED_KEY_SECRET}: ${{{{ secrets.{self._DONATED_KEY_SECRET} }}}}" in raw, (

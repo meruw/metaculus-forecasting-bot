@@ -49,6 +49,7 @@ from metaculus_bot.constants import (
     CREDIT_ALERT_RESUME_DATE,
     OPENROUTER_CREDIT_FLOOR_USD,
     PROMPT_TOKENS_ALERT_THRESHOLD,
+    anthropic_direct_profile_active,
     donated_openrouter_key_enabled,
 )
 
@@ -697,11 +698,18 @@ class RoleSpendTracker(CustomLogger):
         del start_time, end_time  # CustomLogger hook signature; the ledger is not timed
         metadata = (kwargs.get("litellm_params") or {}).get("metadata") or {}
         role = metadata.get(ROLE_METADATA_KEY, UNTAGGED_ROLE)
+        key_alias = metadata.get(KEY_ALIAS_METADATA_KEY, UNKNOWN_KEY_ALIAS)
         usage = _openrouter_call_usage(response_obj)
+        cost_usd = usage.cost_usd
+        if cost_usd is None and key_alias == DIRECT_KEY_ALIAS and anthropic_direct_profile_active():
+            # The Anthropic API reports tokens, never dollars, so the anthropic_direct profile books
+            # litellm's own price-map estimate (web search fees included). Without it every row of
+            # the profile's ledger reads usd=n/a. Detail: docs/anthropic_profile.md "Spend control".
+            cost_usd = _as_float(kwargs.get("response_cost"))
         record_llm_call_spend(
             role,
-            metadata.get(KEY_ALIAS_METADATA_KEY, UNKNOWN_KEY_ALIAS),
-            cost_usd=usage.cost_usd,
+            key_alias,
+            cost_usd=cost_usd,
             byok_upstream_usd=usage.byok_upstream_usd,
             is_byok=usage.is_byok,
             tokens=usage.tokens,

@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from metaculus_bot.constants import (
+    ASKNEWS_API_KEY_ENV,
     ASKNEWS_BACKOFF_SECS,
     ASKNEWS_CLIENT_ID_ENV,
     ASKNEWS_MAX_TRIES,
@@ -237,16 +238,17 @@ async def _asknews_search_with_retry(sdk: Any, query: str, tries: int, backoff: 
 async def _call_asknews_search(query: str) -> list[Any]:
     from asknews_sdk import AsyncAskNewsSDK  # noqa: PLC0415  # HARNESS-SCAN-EXEMPT-function-level-import
 
-    client_id = os.getenv(ASKNEWS_CLIENT_ID_ENV)
-    secret = os.getenv(ASKNEWS_SECRET_ENV)
-    if not client_id or not secret:
-        raise ValueError(f"Missing AskNews credentials: {ASKNEWS_CLIENT_ID_ENV} / {ASKNEWS_SECRET_ENV}")
+    auth = research_providers.asknews_auth_kwargs()
+    if auth is None:
+        raise ValueError(
+            f"Missing AskNews credentials: {ASKNEWS_API_KEY_ENV}, or {ASKNEWS_CLIENT_ID_ENV} / {ASKNEWS_SECRET_ENV}"
+        )
 
     tries = max(1, int(ASKNEWS_MAX_TRIES))
     backoff = float(ASKNEWS_BACKOFF_SECS)
     semaphore = research_providers.get_asknews_semaphore()
 
-    async with semaphore, AsyncAskNewsSDK(client_id=client_id, client_secret=secret, scopes={"news"}) as sdk:
+    async with semaphore, AsyncAskNewsSDK(**auth, scopes={"news"}) as sdk:
         return await _asknews_search_with_retry(sdk, query, tries, backoff)
 
 

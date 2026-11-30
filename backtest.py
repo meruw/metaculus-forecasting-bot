@@ -29,8 +29,8 @@ from metaculus_bot.backtest.scoring import GroundTruth, QuestionScore, score_rep
 from metaculus_bot.benchmark.bot_factory import (
     BENCHMARK_BOT_CONFIG,
     DEFAULT_HELPER_LLMS,
-    INDIVIDUAL_MODEL_SPECS,
     create_individual_bots,
+    individual_model_specs,
 )
 from metaculus_bot.benchmark.heartbeat import install_benchmarker_heartbeat
 from metaculus_bot.benchmark.logging_setup import configure_benchmark_logging
@@ -272,10 +272,12 @@ async def run_backtest(args: argparse.Namespace) -> None:
     logger.info(f"After research setup: {len(clean_questions)} questions, {len(research_cache)} cached")
 
     # Create bots
+    # Under ROSTER_PROFILE=anthropic_direct the arms are that roster's members (plus Fable at a
+    # second effort); otherwise the catalog's INDIVIDUAL_MODEL_SPECS. docs/anthropic_profile.md.
     bots: list[TemplateForecaster] = create_individual_bots(
-        # INDIVIDUAL_MODEL_SPECS values are str | GeneralLlm (the "name" key is a str); the factory
+        # The spec values are str | GeneralLlm (the "name" key is a str); the factory
         # reads "name"/"forecaster" by key, so the looser value type is safe to pass here.
-        cast("Any", INDIVIDUAL_MODEL_SPECS),
+        cast("Any", individual_model_specs()),
         DEFAULT_HELPER_LLMS,
         BENCHMARK_BOT_CONFIG,
         batch_size=BENCHMARK_BATCH_SIZE,

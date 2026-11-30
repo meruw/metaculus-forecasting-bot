@@ -22,6 +22,8 @@ def test_operational_github_defaults_use_the_canonical_repository() -> None:
     assert download_research.DEFAULT_REPO == CANONICAL_REPOSITORY
     assert verify_completeness.DEFAULT_REPO == CANONICAL_REPOSITORY
     assert backfill_research_from_logs.DEFAULT_REPO == CANONICAL_REPOSITORY
-    assert cronjob_dispatch_setup.GITHUB_DISPATCH_URL.startswith(
+    # The fork's own targets come from --repo / GH_DISPATCH_REPO; with neither, upstream's stays the default.
+    assert cronjob_dispatch_setup.DEFAULT_DISPATCH_REPO == CANONICAL_REPOSITORY
+    assert cronjob_dispatch_setup.dispatch_url(cronjob_dispatch_setup.DEFAULT_DISPATCH_REPO, "x.yaml").startswith(
         f"https://api.github.com/repos/{CANONICAL_REPOSITORY}/"
     )

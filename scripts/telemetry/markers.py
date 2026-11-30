@@ -644,6 +644,24 @@ MARKER_SPECS: list[MarkerSpec] = [
         ),
     ),
     MarkerSpec(
+        "raw_news_forecaster",
+        # Why: which member read the raw articles instead of the briefing. Receipt: docs/telemetry_markers.md "RAW_NEWS_FORECASTER".
+        re.compile(
+            r"RAW_NEWS_FORECASTER:\s*question=(?P<question>\S+)\s+model=(?P<model>\S+)"
+            r"\s+shared_chars=(?P<shared_chars>\d+)\s+raw_view_chars=(?P<raw_view_chars>\d+)"
+        ),
+        qid_kind=QID_KIND_QUESTION_ID,  # forecaster.py emits question.id_of_question
+    ),
+    MarkerSpec(
+        "question_attempt_skip",
+        # Why: at reason=cap the question is forfeited. Receipt: docs/telemetry_markers.md "QUESTION_ATTEMPT_SKIP".
+        re.compile(
+            r"QUESTION_ATTEMPT_SKIP:\s*question=(?P<question>\S+)\s+post_id=(?P<post_id>\d+)"
+            r"\s+platform=(?P<platform>\S+)\s+attempts=(?P<attempts>\d+)\s+cap=(?P<cap>\d+)\s+reason=(?P<reason>\S+)"
+        ),
+        qid_kind=QID_KIND_QUESTION_ID,  # attempt_memory.py emits question.id_of_question beside the post id
+    ),
+    MarkerSpec(
         "skip_guard_unreadable",
         # Why: the re-spend guard failed shut on this post. Receipt: docs/telemetry_markers.md "SKIP_GUARD_UNREADABLE".
         re.compile(
@@ -793,6 +811,24 @@ MARKER_SPECS: list[MarkerSpec] = [
             r"\s+personal_usd=(?P<personal_usd>\S+)\s+prompt_tokens=(?P<prompt_tokens>\d+)"
             r"\s+cached_tokens=(?P<cached_tokens>\d+)\s+cached_share=(?P<cached_share>\S+)"
             r"\s+max_prompt_tokens=(?P<max_prompt_tokens>\d+)\s+max_prompt_role=(?P<max_prompt_role>\S+)"
+        ),
+    ),
+    MarkerSpec(
+        "spend_pacing",
+        # Why: the roster a run forecast with, and the numbers it was decided on. Receipt: docs/telemetry_markers.md "SPEND_PACING".
+        re.compile(
+            r"SPEND_PACING:\s*level=(?P<level>\d+)\s+name=(?P<name>\S+)\s+headroom=(?P<headroom>\S+)"
+            r"\s+spent_usd=(?P<spent_usd>\S+)\s+budget_usd=(?P<budget_usd>\S+)\s+cycle_start=(?P<cycle_start>\S+)"
+            r"\s+cycle_end=(?P<cycle_end>\S+)\s+ledger=(?P<ledger>\S+)\s+forecasters=(?P<forecasters>\S+)"
+            r"\s+web_search=(?P<web_search>\S+)"
+        ),
+    ),
+    MarkerSpec(
+        "spend_ledger",
+        # Why: the billing cycle's running total, the one number pacing reads. Receipt: docs/telemetry_markers.md "SPEND_LEDGER".
+        re.compile(
+            r"SPEND_LEDGER:\s*cycle_start=(?P<cycle_start>\S+)\s+run_usd=(?P<run_usd>\S+)"
+            r"\s+spent_usd=(?P<spent_usd>\S+)\s+questions=(?P<questions>\d+)\s+runs=(?P<runs>\d+)"
         ),
     ),
     MarkerSpec(

@@ -439,6 +439,18 @@ def asknews_summarizer_prompt(
     )
 
 
+# Heads the news section of the one forecaster that reads the raw articles on purpose (the
+# anthropic_direct profile's input diversity). Same screening duties as the soft-fail banner below,
+# without the failure wording: nothing failed. Not a markdown heading, for the same reason.
+RAW_NEWS_VIEW_BANNER = (
+    "> **RAW NEWS ARTICLES — search results as returned, not an analyst briefing.**\n"
+    "> No per-article relevance gate ran, some articles are off-topic or repeat each other, ordering is "
+    "the raw feed's (historical before recent), and no [PRE-WINDOW] labels were applied. Date every "
+    "fact yourself, check each article against the resolution criteria before using "
+    "it, and apply the window rule in the question block to decide whether a pre-open event counts."
+)
+
+
 # Not a markdown heading: ``_demote_inner_headings`` would mangle the provider header. Receipt: docs/prompts.md "SUMMARIZER_SOFT_FAIL_BANNER".
 SUMMARIZER_SOFT_FAIL_BANNER = (
     "> **⚠ RAW UNSCREENED ARTICLES — the analyst-briefing pass failed for this question.**\n"

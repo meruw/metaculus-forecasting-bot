@@ -18,6 +18,9 @@ REFERENCE_COPY_OF_*
 # Run logs embed full research bundles and forecaster rationales -> never commit on a public fork.
 /run_logs
 *.log
+# The anthropic_direct profile's spend ledger and attempt memory (SPEND_LEDGER_PATH, QUESTION_ATTEMPTS_PATH);
+# they live in the Actions cache.
+/bot_state
 
 # Scratch, plans, audits, handoffs -- local research state, never committed.
 # `scratch*/` covers both scratch/ and scratch_docs_and_planning/ in one rule.

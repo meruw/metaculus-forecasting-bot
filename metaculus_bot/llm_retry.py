@@ -160,6 +160,24 @@ def _is_transient_type(exc: BaseException) -> bool:
     return llm_status_code(exc) in TRANSIENT_HTTP_STATUS_CODES and not is_zero_output_failure(exc)
 
 
+# A rate limit is the one retryable status the transient set leaves out (see the note on
+# ``TRANSIENT_RETRY_EXCEPTIONS``): the OpenRouter sites answer it with a key swap instead.
+RATE_LIMIT_HTTP_STATUS_CODE: int = 429
+
+
+def is_transient_or_rate_limited(exc: BaseException) -> bool:
+    """The transient predicate plus a rate limit, for a site with no second key to fall back to.
+
+    Under ROSTER_PROFILE=anthropic_direct every call bills one Anthropic key, so a 429 has no
+    key swap behind it and the only recovery is to wait for the per-minute bucket to refill. An
+    overloaded API (HTTP 529, which litellm raises as ``InternalServerError``) is already in the
+    transient set. The elapsed gate still applies, and a 429 is always fast.
+    """
+    if _is_transient_type(exc):
+        return True
+    return isinstance(exc, litellm.exceptions.RateLimitError) or llm_status_code(exc) == RATE_LIMIT_HTTP_STATUS_CODE
+
+
 # Message markers for the empty/whitespace-body case: litellm re-wraps a
 # JSONDecodeError on an unparseable HTTP body ("Unable to get json response -
 # Expecting value: ...") — the 2026-07-25 production failure where OpenRouter

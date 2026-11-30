@@ -14,9 +14,15 @@ from typing import Any, cast
 from forecasting_tools import GeneralLlm
 
 from metaculus_bot.aggregation_strategies import AggregationStrategy
+from metaculus_bot.constants import anthropic_direct_profile_active
 from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
 from metaculus_bot.forecaster import TemplateForecaster
-from metaculus_bot.llm_configs import PARSER_LLM, RESEARCHER_LLM, SUMMARIZER_LLM
+from metaculus_bot.llm_configs import (
+    PARSER_LLM,
+    RESEARCHER_LLM,
+    SUMMARIZER_LLM,
+    anthropic_direct_backtest_forecasters,
+)
 
 # temperature=None defers reasoning models to provider defaults; redundant on
 # ft 0.2.92 (GeneralLlm ctor default is already None). top_p left unset.
@@ -127,6 +133,24 @@ STACKING_MODEL_SPECS: tuple[Mapping[str, GeneralLlm], ...] = (
 )
 
 
+def anthropic_direct_model_specs() -> tuple[Mapping[str, str | GeneralLlm], ...]:
+    """One arm per member of the anthropic_direct roster, plus Fable at a second effort.
+
+    The arms are ``llm_configs.ANTHROPIC_DIRECT_BACKTEST_ARMS``; every arm reads the same cached
+    research, so differences between arms are differences between forecasters.
+    """
+    return tuple(
+        MappingProxyType({"name": name, "forecaster": forecaster})
+        for name, forecaster in anthropic_direct_backtest_forecasters()
+    )
+
+
+def individual_model_specs() -> tuple[Mapping[str, str | GeneralLlm], ...]:
+    """The single-forecaster arms a backtest scores: the profile's roster under
+    ROSTER_PROFILE=anthropic_direct, the catalog's ``INDIVIDUAL_MODEL_SPECS`` otherwise."""
+    return anthropic_direct_model_specs() if anthropic_direct_profile_active() else INDIVIDUAL_MODEL_SPECS
+
+
 def create_individual_bots(
     model_specs: Iterable[Mapping[str, str | GeneralLlm]],
     helper_llms: dict[str, GeneralLlm],
@@ -191,6 +215,8 @@ __all__ = [
     "MODEL_CATALOG",
     "MODEL_CONFIG",
     "STACKING_MODEL_SPECS",
+    "anthropic_direct_model_specs",
     "create_individual_bots",
     "create_stacking_bots",
+    "individual_model_specs",
 ]

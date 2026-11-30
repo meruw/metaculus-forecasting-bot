@@ -235,7 +235,7 @@ def test_run_backtest_full_flow(
     )
     mock_leakage.assert_awaited_once_with([question], {123: ground_truth})
     mock_create_bots.assert_called_once_with(
-        backtest.INDIVIDUAL_MODEL_SPECS,
+        INDIVIDUAL_MODEL_SPECS,
         backtest.DEFAULT_HELPER_LLMS,
         backtest.BENCHMARK_BOT_CONFIG,
         batch_size=backtest.BENCHMARK_BATCH_SIZE,

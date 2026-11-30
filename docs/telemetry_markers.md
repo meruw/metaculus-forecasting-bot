@@ -79,6 +79,8 @@ incidents behind the design.
 | `RUN_ALERTABLE_SUMMARY` (matches the log line `Run completed ... with N alertable ...`) | `cli.py` | The end-of-run alertable breakdown, emitted on every path. |
 | `ONLY_POSTS` | `cli.py:_tournament_source` | The `--only-posts` smoke filter, one line per run that set it. |
 | `QUESTION_CAP_FORFEIT` | `forecaster.py:forecast_questions` | The `max_questions_per_run` cap. |
+| `QUESTION_ATTEMPT_SKIP` | `attempt_memory.py:drop_exhausted` | Per-question: the attempt memory held a question back, at its cap (a forfeit) or inside the retry gap. |
+| `RAW_NEWS_FORECASTER` | `forecaster.py:_research_for_forecaster` | Per-question, anthropic_direct only: which member read the raw AskNews articles instead of the briefing. |
 | `SKIP_GUARD_UNREADABLE` | `forecaster.py:_drop_questions_with_unreadable_forecast_history` | Per-question WARNING: the re-spend guard could not read `my_forecasts`, so the question was dropped rather than treated as never forecast. |
 | `GEMINI_UNGROUNDED_SUPPRESSED` | `research/gemini_search.py:_format_grounded_response` | Gemini grounded-search suppression. |
 | `GEMINI_SELF_CITATION` | `research/gemini_search.py:_format_grounded_response` | Per-response self-citation verification counts, emitted before the grounded-search floor decision. |
@@ -93,6 +95,8 @@ incidents behind the design.
 | `GAP_FILL_V1_TRIAGE` | `research/targeted.py:run_gap_fill_pass` | Per-question gap-fill v1 triage: how many gaps the analyzer listed, how many the resolver searched, and the count dropped per reason before any spend. |
 | `CREDIT_BALANCE` / `CREDIT_SPEND` / `CREDIT_ROLE_SPEND` / `CREDIT_FLOOR_BREACH` | `credit_telemetry.py` | OpenRouter credit balance, spend, per-role spend, and floor-breach markers. |
 | `CREDIT_RUN_SUMMARY` | `credit_telemetry.py:log_run_summary` | Per-run, on every path: the role ledger folded to dollars per question, by key, with the run's token totals and largest prompt. |
+| `SPEND_PACING` | `spend_pacing.py:apply_pacing` | Per-run, anthropic_direct only: the pacing level the run forecast at and the numbers it was decided on. |
+| `SPEND_LEDGER` | `spend_pacing.py:record_run_spend` | Per-run, anthropic_direct only: the billing cycle's running spend after this run. |
 | `PROMPT_SIZE_ALERT` | `credit_telemetry.py:_alert_on_oversized_prompt` | Per-call WARN: one LLM call's prompt exceeded `PROMPT_TOKENS_ALERT_THRESHOLD`. |
 | `DONATED_KEY_STATE` | `credit_telemetry.py:classify_donated_key_state` | Per-run, at most once: the `/auth/key` probe's verdict on the donated key. |
 | `LITELLM_CALLBACK_DRAIN_TIMEOUT` | `credit_telemetry.py:drain_litellm_callbacks` | Per-run completeness flag on that run's `CREDIT_ROLE_SPEND` rows. |
@@ -1221,6 +1225,31 @@ stay one string). On Mantic the fetch ceiling is 500 against a default cap of 10
 hour's batch opens at once, so each row is a paid forecast the run never made; the only trace
 before this spec was a free-text WARNING gone with the 90-day GitHub Actions log expiry.
 
+### QUESTION_ATTEMPT_SKIP
+
+The attempt memory (`attempt_memory.py:drop_exhausted`, called from `forecast_questions` beside the
+skip guard, and only when `QUESTION_ATTEMPTS_PATH` is set, which today is the anthropic_direct
+workflow). One line per question the run did not start because of its attempt history: the question
+id, the post id, the platform, the attempts on record, the cap, and `reason`. `reason=cap` (WARNING)
+means every attempt is used and the question is forfeited for the rest of its window;
+`reason=too_soon` (INFO) means the last attempt was under `QUESTION_ATTEMPT_MIN_GAP_SECONDS` ago and
+a later run picks it up. The skip guard only knows published questions, so before this a question on
+which every forecaster failed was researched again on every run of its window with no trace beyond
+the repeated failures. The count is taken when a run starts a question, before any spend
+(`record_attempts`), so `attempts` counts starts, not failures. Guide: docs/anthropic_profile.md
+"Attempt memory and the account preflight".
+
+### RAW_NEWS_FORECASTER
+
+One INFO line per question on which a forecaster read the raw-news variant of the research bundle
+(`forecaster.py:_research_for_forecaster`): the question id, the member's model slug, and the length
+in characters of the shared bundle and of the variant. Emitted only under
+`ROSTER_PROFILE=anthropic_direct` with `RAW_NEWS_FORECASTER_ENABLED`, outside backtests, with at
+least two forecasters running. Its absence on a question in such a run means no variant existed: no
+AskNews articles, a summarizer soft-fail (everyone read the raw articles), or a bundle that gap-fill
+extended. It is the only record of which member's input differed, which a per-member analysis has to
+condition on. Guide: docs/anthropic_profile.md "Input diversity".
+
 ### SKIP_GUARD_UNREADABLE
 
 The fail-shut leg of the skip-previously-forecasted guard
@@ -1513,6 +1542,36 @@ that role (`none` on an empty ledger; the sentinel coerces to None like `n/a`).
 
 Consumers: `scripts/cost_report.py` (`make cost_report`) takes a run's question count from this line
 and falls back to counting its `FORECASTERS_SURVIVED` lines on the runs archived before it.
+
+### SPEND_PACING
+
+One line per run from `spend_pacing.py:apply_pacing`, under `ROSTER_PROFILE=anthropic_direct` with
+`MONTHLY_BUDGET_USD` set: INFO at level 0, WARNING at a reduced level. `level` and `name` are the row
+of `constants.SPEND_PACING_LEVELS` the run took; `headroom` is the remaining budget divided by what
+the rest of the billing cycle costs at the budgeted daily rate (1.0 is exactly on pace);
+`spent_usd` is the cycle's total read from the ledger before the run and `budget_usd` the budget;
+`cycle_start` and `cycle_end` are the UTC dates bounding the cycle; `ledger` is `ok`, `missing` (no
+file, the first run of a deployment or a lost copy) or `unreadable` (a file that did not parse), and
+on the last two the decision was made on a spend of zero; `forecasters` is the comma-separated roster
+the run forecast with (a lone model stays a string); `web_search` is `on` or `off` for the run. The
+decision is a pure function of these fields, so a run's roster can be re-derived from its line. A
+run with pacing off logs `SPEND_PACING: off (...)`, which this spec does not match. Run-level, so no
+question ref. Guide: docs/anthropic_profile.md "Spend pacing".
+
+### SPEND_LEDGER
+
+One INFO line per run that spent or forecast anything, from `spend_pacing.py:record_run_spend`
+(called from `cli.main`'s `finally`, after `CREDIT_RUN_SUMMARY`): `cycle_start` is the billing
+cycle's first UTC day, `run_usd` this run's `charged_usd`, `spent_usd` the cycle's total including
+it, and `questions` and `runs` the cycle's counts. A run that spent nothing and published nothing
+logs no line and leaves the ledger file untouched. The series of `spent_usd` values is the
+month-to-date spend the next run's `SPEND_PACING` reads, and the place to see a total that restarted
+after a lost ledger. It is litellm's list-price estimate of completed calls, not an invoice.
+
+Two unharvested WARNING lines sit beside it: `SPEND_LEDGER_UNREADABLE: path=... error=...` (a copy of
+the file did not parse and was skipped) and `SPEND_LEDGER_WRITE_FAILED: error=... detail=...` (the
+run's spend was not recorded). The attempt memory logs the same pair as
+`QUESTION_ATTEMPTS_UNREADABLE` and `QUESTION_ATTEMPTS_WRITE_FAILED`. None stops a run.
 
 ### PROMPT_SIZE_ALERT
 

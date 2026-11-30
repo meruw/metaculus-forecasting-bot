@@ -56,6 +56,7 @@ from metaculus_bot.llm_retry import (
     invoke_with_broad_retry,
     invoke_with_transient_retry,
     is_broadly_retryable,
+    is_transient_or_rate_limited,
     llm_error_fields,
     llm_status_code,
 )
@@ -1218,3 +1219,25 @@ def test_llm_error_fields_reads_type_and_status() -> None:
 def test_llm_error_fields_reports_none_outside_the_llm_tree() -> None:
     """``None`` is the registry's null sentinel, so the status field always parses."""
     assert llm_error_fields(ValueError("bad")) == "error=ValueError status=None"
+
+
+# ---------------------------------------------------------------------------
+# The rate-limit predicate, for a call site with no second key (the anthropic_direct web search).
+# ---------------------------------------------------------------------------
+
+
+def test_rate_limit_predicate_adds_429_to_the_transient_set() -> None:
+    typed = litellm_exc.RateLimitError("slow down", model="m", llm_provider="anthropic")
+    assert is_transient_or_rate_limited(typed) is True
+    assert is_transient_or_rate_limited(_api_error_with_status(429)) is True
+    assert is_transient_or_rate_limited(_timeout()) is True
+    assert is_transient_or_rate_limited(_api_error_with_status(529)) is True
+
+
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422])
+def test_rate_limit_predicate_still_rejects_deterministic_client_errors(status: int) -> None:
+    assert is_transient_or_rate_limited(_api_error_with_status(status)) is False
+
+
+def test_rate_limit_predicate_rejects_non_llm_errors() -> None:
+    assert is_transient_or_rate_limited(ValueError("bad")) is False

@@ -166,15 +166,22 @@ def _run_bot_env(workflow: dict) -> dict[str, str]:
     return {**(job.get("env") or {}), **(step.get("env") or {})}
 
 
+# Artifacts a bot workflow uploads that are NOT its research: the anthropic_direct workflow's
+# spend ledger and attempt memory (docs/anthropic_profile.md "Bot state between runs"). Named
+# here so any other second upload still trips the single-research-upload invariant below.
+_NON_RESEARCH_ARTIFACTS = frozenset({"bot-state"})
+
+
 def _upload_step(workflow: dict) -> dict:
-    """The single ``actions/upload-artifact`` step in a bot workflow."""
+    """The single ``actions/upload-artifact`` step that ships a bot workflow's research and logs."""
     steps = [
         step
         for job in workflow["jobs"].values()
         for step in job.get("steps", [])
         if str(step.get("uses", "")).startswith("actions/upload-artifact")
+        and step.get("with", {}).get("name") not in _NON_RESEARCH_ARTIFACTS
     ]
-    assert len(steps) == 1, f"expected exactly one upload-artifact step, got {len(steps)}"
+    assert len(steps) == 1, f"expected exactly one research upload-artifact step, got {len(steps)}"
     return steps[0]
 
 
@@ -202,6 +209,7 @@ class TestBotWorkflowsArchiveTheirResearch:
             ".github/workflows/run_bot_on_metaculus_cup.yaml",
             ".github/workflows/run_bot_on_minibench.yaml",
             ".github/workflows/run_bot_on_tournament.yaml",
+            ".github/workflows/run_bot_on_tournament_anthropic.yaml",
             ".github/workflows/test_bot.yaml",
             ".github/workflows/test_bot_basic.yaml",
         ]

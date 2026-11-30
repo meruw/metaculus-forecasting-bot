@@ -4,24 +4,31 @@ import logging
 import os
 import sys
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Any, Literal, NamedTuple, get_args
+from typing import Any, Literal, NamedTuple, TypedDict, get_args
 
-from forecasting_tools import ForecastReport, MetaculusApi
+import litellm
+from forecasting_tools import ForecastReport, GeneralLlm, MetaculusApi
 
 from metaculus_bot.aggregation_strategies import AggregationStrategy
 from metaculus_bot.api_preflight import verify_api_identity, verify_metaculus_api_identity
 from metaculus_bot.constants import (
+    ANTHROPIC_DIRECT_PREFIX,
     CREDIT_ALERT_RESUME_DATE,
     DONATED_OPENROUTER_KEY_ENABLED_ENV,
     MANTIC_API_BASE_URL,
     MANTIC_TOURNAMENT_END_DATE,
     MANTIC_TOURNAMENT_ID,
+    MAX_QUESTIONS_PER_RUN_ENV,
+    MAX_QUESTIONS_PER_RUN_UNLIMITED,
     METACULUS_CUP_ID,
     PERSIST_RESEARCH_ENABLED_ENV,
+    PERSONAL_ANTHROPIC_KEY_ENV,
     PLATFORM_MANTIC,
     PLATFORM_METACULUS,
     TEST_QUESTIONS_OVERRIDE_ENV,
     TOURNAMENT_ID,
+    anthropic_direct_profile_active,
+    anthropic_search_enabled,
     check_fall_cup_reminder,
     check_tournament_dates,
     credit_alerts_active,
@@ -35,6 +42,7 @@ from metaculus_bot.credit_telemetry import (
     install_role_spend_tracker,
     log_role_spend,
     log_run_summary,
+    run_spend_summary,
 )
 from metaculus_bot.fallback_openrouter import (
     check_deprecation_alerts_and_exit,
@@ -62,7 +70,9 @@ from metaculus_bot.mantic import (
 )
 from metaculus_bot.publish_hardening import apply_publish_hardening
 from metaculus_bot.research.persistence import ResearchPersistenceWriter
+from metaculus_bot.research.providers import build_anthropic_search_llm
 from metaculus_bot.run_status import RUN_STATUS, record_cli_failure, write_run_status_from_environment
+from metaculus_bot.spend_pacing import apply_pacing, decide_for_run, record_run_spend
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +103,87 @@ def _assert_personal_keys_only() -> None:
             "not read false. Set it to false in the environment before starting the process: the roster "
             "freezes its OpenRouter key at import, so the donated key cannot be switched off from here."
         )
+
+
+def _assert_anthropic_direct_ready() -> None:
+    """Fail shut before any fetch or spend when the anthropic_direct profile has no Anthropic key.
+
+    Every LLM role in that profile bills ``PERSONAL_ANT_KEY`` and there is no fallback provider,
+    so a run without it would fetch questions and research them only to drop every forecaster.
+    """
+    if not os.getenv(PERSONAL_ANTHROPIC_KEY_ENV):
+        raise RuntimeError(
+            f"ROSTER_PROFILE=anthropic_direct needs {PERSONAL_ANTHROPIC_KEY_ENV} (an Anthropic Console API key); "
+            "it is unset. See docs/anthropic_profile.md."
+        )
+    logger.info(
+        "ROSTER_PROFILE: anthropic_direct, forecasters=%s, support roles on %s, web_search=%s",
+        [f"{llm.model}@{llm.litellm_kwargs.get('reasoning_effort')}" for llm in FORECASTER_LLMS],
+        sorted({PARSER_LLM.model, SUMMARIZER_LLM.model}),
+        "on" if anthropic_search_enabled() else "off",
+    )
+    # litellm sends output_config.effort only for models its price map flags. The direct builder
+    # registers the one roster model the pinned litellm's bundled map lacks (claude-fable-5-2), so
+    # this is the backstop for a roster edit that adds another: such a model would silently run at
+    # its API-default effort. Loud, not fatal: the call still works.
+    no_effort = sorted(
+        {
+            llm.model
+            for llm in [*FORECASTER_LLMS, PARSER_LLM, SUMMARIZER_LLM]
+            if not litellm.model_cost.get(llm.model.removeprefix(ANTHROPIC_DIRECT_PREFIX), {}).get(
+                "supports_output_config"
+            )
+        }
+    )
+    if no_effort:
+        logger.warning(
+            "ROSTER_PROFILE: litellm's model map has no effort support for %s, so litellm DROPS their "
+            "configured effort and the API default applies (usually higher, so costlier). Add the "
+            "model to constants.ANTHROPIC_DIRECT_MODEL_MAP_BACKFILL; see docs/anthropic_profile.md.",
+            no_effort,
+        )
+    if anthropic_search_enabled():
+        # Built once and discarded: a malformed ANTHROPIC_SEARCH_* override stops the run here,
+        # rather than failing the search provider on every question after the spend has started.
+        build_anthropic_search_llm()
+
+
+def _forecasters_for_run(run_mode: RunMode) -> list[GeneralLlm]:
+    """The roster this run forecasts with.
+
+    The configured roster, except under anthropic_direct with ``MONTHLY_BUDGET_USD`` set, where a
+    billing cycle whose spend is ahead of the pro-rated budget gets a cheaper one
+    (docs/anthropic_profile.md "Spend pacing"). ``decide_for_run`` is None everywhere else.
+    """
+    forecasters = mantic_forecasters() if run_mode == "mantic" else FORECASTER_LLMS
+    pacing = decide_for_run()
+    return forecasters if pacing is None else apply_pacing(pacing, forecasters)
+
+
+class _QuestionCapKwargs(TypedDict, total=False):
+    max_questions_per_run: int | None
+
+
+def _max_questions_per_run_kwargs() -> _QuestionCapKwargs:
+    """TemplateForecaster's ``max_questions_per_run`` from ``MAX_QUESTIONS_PER_RUN``, or {} when unset.
+
+    Unset keeps the forecaster's own default. ``unlimited`` lifts the cap; anything else must be
+    a positive integer, and a malformed value fails shut rather than silently uncapping spend.
+    """
+    raw = os.getenv(MAX_QUESTIONS_PER_RUN_ENV, "").strip().lower()
+    if raw == "":
+        return {}
+    if raw == MAX_QUESTIONS_PER_RUN_UNLIMITED:
+        return {"max_questions_per_run": None}
+    try:
+        cap = int(raw)
+    except ValueError:
+        cap = 0
+    if cap <= 0:
+        raise ValueError(
+            f"{MAX_QUESTIONS_PER_RUN_ENV}={raw!r} must be a positive integer or {MAX_QUESTIONS_PER_RUN_UNLIMITED!r}"
+        )
+    return {"max_questions_per_run": cap}
 
 
 def _configure_process(run_mode: RunMode) -> None:
@@ -129,6 +220,9 @@ def _configure_process(run_mode: RunMode) -> None:
 
     # Reset here, not in forecast_questions: that fetch runs first. See docs/architecture.md "CLI startup wiring".
     reset_post_drop_count()
+
+    if anthropic_direct_profile_active():
+        _assert_anthropic_direct_ready()
 
     # One-shot and unauthenticated, so no token reaches a hijacked host. See docs/architecture.md "CLI startup wiring".
     if run_mode == "mantic":
@@ -407,7 +501,7 @@ def _run_cli() -> None:
 
     # dict[str, Any] because "forecasters" holds a list the parent's invariant annotation cannot express.
     llms: dict[str, Any] = {
-        "forecasters": mantic_forecasters() if run_mode == "mantic" else FORECASTER_LLMS,
+        "forecasters": _forecasters_for_run(run_mode),
         "stacker": STACKER_LLM,
         "analyzer": DISAGREEMENT_ANALYZER_LLM,
         "summarizer": SUMMARIZER_LLM,
@@ -429,6 +523,7 @@ def _run_cli() -> None:
         research_sink=research_sink,
         llms=llms,
         metaculus_client=metaculus_client,
+        **_max_questions_per_run_kwargs(),
     )
 
     # Installed before the first completion. See docs/operations.md "Credit telemetry and the refill floor".
@@ -444,7 +539,10 @@ def _run_cli() -> None:
     finally:
         donated_below_floor = credit_telemetry.log_end_and_check_floor()
         log_role_spend()
-        log_run_summary(n_questions=sum(isinstance(report, ForecastReport) for report in forecast_reports))
+        n_questions = sum(isinstance(report, ForecastReport) for report in forecast_reports)
+        log_run_summary(n_questions=n_questions)
+        # The cycle's running total that the next run paces on; a no-op outside anthropic_direct.
+        record_run_spend(charged_usd=run_spend_summary(n_questions).charged_usd, n_questions=n_questions)
         # Records accumulate in memory all run: without this flush a crash archives nothing.
         if research_writer is not None:
             research_writer.flush()

@@ -4,8 +4,11 @@ The script exists because GitHub delivers about a fifth of this repository's sch
 firings, so an external dispatcher calls the workflow-dispatch endpoint instead; what is pinned
 here is the exact job specs (URL, headers, body, cadence, enabled flags), the idempotency diff
 (unchanged versus update, tolerant of remote-only fields, list order and header-name case), the
-dry run's redaction (the GitHub token never appears in any output, the placeholder does) and the
-fail-fast on ``--apply`` without both secrets.
+dry run's redaction (the GitHub token never appears in any output, the placeholder does), the
+fail-fast on ``--apply`` without both secrets, and the target selection: upstream's three jobs on
+upstream's repository when nothing is passed, a fork's repository and ref from ``--repo`` /
+``GH_DISPATCH_REPO`` and ``--ref``, and the anthropic_direct job set from ``--profile`` or
+``ROSTER_PROFILE``.
 
 ``FakeCronJobApi`` stands in for ``requests.Session`` with the REST API's own shapes, including the
 one that matters for the diff: ``GET /jobs`` returns summaries WITHOUT ``extendedData`` or
@@ -26,11 +29,13 @@ from typing import Any
 import pytest
 import requests
 
+from metaculus_bot import constants
 from scripts import cronjob_dispatch_setup as setup
 from scripts.cronjob_dispatch_setup import (
     ACTION_CREATE,
     ACTION_UNCHANGED,
     ACTION_UPDATE,
+    ANTHROPIC_DIRECT_DISPATCH_JOBS,
     DISPATCH_JOBS,
     GH_DISPATCH_TOKEN_PLACEHOLDER,
     REQUEST_METHOD_POST,
@@ -48,7 +53,10 @@ from tests.http_fakes import json_response, text_response
 FAKE_API_KEY = "cronjob-api-key-0123456789abcdef"
 FAKE_GH_TOKEN = "github_pat_11ABCDEFG0123456789_secretpart"
 
+FORK_REPO = "someone/nsb-fork"
+
 TOURNAMENT, CUP, MANTIC = DISPATCH_JOBS
+(ANTHROPIC_TOURNAMENT,) = ANTHROPIC_DIRECT_DISPATCH_JOBS
 
 
 def remote_job(payload: dict[str, Any], job_id: int) -> dict[str, Any]:
@@ -131,10 +139,12 @@ def payloads_printed(out: str) -> dict[str, dict[str, Any]]:
 
 @pytest.fixture
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
-    """No .env load, neither secret set, no real sleeps; returns the patcher so ``secrets_env`` can build on it."""
+    """No .env load, no secret or target variable set, no real sleeps; returns the patcher for ``secrets_env``."""
     monkeypatch.setattr(setup, "load_environment", lambda: None)
     monkeypatch.delenv(setup.CRONJOB_API_KEY_ENV, raising=False)
     monkeypatch.delenv(setup.GH_DISPATCH_TOKEN_ENV, raising=False)
+    monkeypatch.delenv(setup.GH_DISPATCH_REPO_ENV, raising=False)
+    monkeypatch.delenv(setup.ROSTER_PROFILE_ENV, raising=False)
     monkeypatch.setattr(setup.time, "sleep", lambda _secs: None)
     return monkeypatch
 
@@ -412,6 +422,174 @@ class TestApply:
             plan_actions(CronJobClient(FAKE_API_KEY), [desired(CUP)])
 
         assert api.writes == []
+
+
+class TestAnthropicDirectJobSet:
+    def test_one_job_four_firings_an_hour_and_no_upstream_workflow(self):
+        assert [(job.title, job.workflow_file, job.minutes, job.enabled) for job in ANTHROPIC_DIRECT_DISPATCH_JOBS] == [
+            (
+                "metaculus-bot dispatch: anthropic_direct tournament",
+                "run_bot_on_tournament_anthropic.yaml",
+                (2, 17, 32, 47),
+                True,
+            ),
+        ]
+        upstream_files = {job.workflow_file for job in DISPATCH_JOBS}
+        assert not upstream_files & {job.workflow_file for job in ANTHROPIC_DIRECT_DISPATCH_JOBS}
+
+    def test_its_title_never_matches_an_upstream_job(self):
+        # Titles are the match key in the account: a shared title would make one set patch the other's job.
+        assert not {job.title for job in DISPATCH_JOBS} & {job.title for job in ANTHROPIC_DIRECT_DISPATCH_JOBS}
+
+    def test_the_profile_names_are_the_ones_the_bot_reads(self):
+        assert setup.ROSTER_PROFILE_ENV == constants.ROSTER_PROFILE_ENV
+        assert set(setup.JOB_SETS) == {constants.ROSTER_PROFILE_DEFAULT, constants.ROSTER_PROFILE_ANTHROPIC_DIRECT}
+
+    def test_fork_payload_exactly(self):
+        assert build_job_payload(ANTHROPIC_TOURNAMENT, GH_DISPATCH_TOKEN_PLACEHOLDER, repo=FORK_REPO, ref="main") == {
+            "title": "metaculus-bot dispatch: anthropic_direct tournament",
+            "url": "https://api.github.com/repos/someone/nsb-fork/actions/workflows/run_bot_on_tournament_anthropic.yaml/dispatches",
+            "enabled": True,
+            "saveResponses": False,
+            "requestMethod": 1,
+            "schedule": {
+                "timezone": "UTC",
+                "hours": [-1],
+                "mdays": [-1],
+                "minutes": [2, 17, 32, 47],
+                "months": [-1],
+                "wdays": [-1],
+            },
+            "extendedData": {
+                "headers": {
+                    "Authorization": "Bearer <GH_DISPATCH_TOKEN>",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "Content-Type": "application/json",
+                },
+                "body": '{"ref":"main"}',
+            },
+            "notification": {"onFailure": True, "onSuccess": False, "onDisable": True},
+        }
+
+
+class TestTargetSelection:
+    @staticmethod
+    def _dry_run(capsys, argv: list[str]) -> tuple[str, dict[str, dict[str, Any]]]:
+        assert main(argv) == 0
+        out = capsys.readouterr().out
+        return out, payloads_printed(out)
+
+    @pytest.mark.usefixtures("clean_env", "no_session")
+    def test_nothing_passed_keeps_upstreams_jobs_repo_and_ref(self, capsys):
+        out, payloads = self._dry_run(capsys, [])
+
+        assert "Target: No-Stream/nostreambot-metaculus-bot ref=main profile=default" in out
+        assert list(payloads) == [job.title for job in DISPATCH_JOBS]
+
+    @pytest.mark.usefixtures("clean_env", "no_session")
+    def test_the_profile_flag_selects_the_anthropic_job_set_on_the_given_repo(self, capsys):
+        out, payloads = self._dry_run(capsys, ["--profile", "anthropic_direct", "--repo", FORK_REPO])
+
+        assert "Target: someone/nsb-fork ref=main profile=anthropic_direct" in out
+        assert payloads == {
+            ANTHROPIC_TOURNAMENT.title: build_job_payload(
+                ANTHROPIC_TOURNAMENT, GH_DISPATCH_TOKEN_PLACEHOLDER, repo=FORK_REPO
+            )
+        }
+
+    @pytest.mark.usefixtures("no_session")
+    def test_roster_profile_and_gh_dispatch_repo_in_the_environment_do_the_same(self, clean_env, capsys):
+        clean_env.setenv(setup.ROSTER_PROFILE_ENV, " Anthropic_Direct ")
+        clean_env.setenv(setup.GH_DISPATCH_REPO_ENV, FORK_REPO)
+
+        _, payloads = self._dry_run(capsys, [])
+
+        assert list(payloads) == [ANTHROPIC_TOURNAMENT.title]
+        assert payloads[ANTHROPIC_TOURNAMENT.title]["url"].startswith(f"https://api.github.com/repos/{FORK_REPO}/")
+
+    @pytest.mark.usefixtures("no_session")
+    def test_flags_beat_the_environment(self, clean_env, capsys):
+        clean_env.setenv(setup.ROSTER_PROFILE_ENV, "anthropic_direct")
+        clean_env.setenv(setup.GH_DISPATCH_REPO_ENV, "someone/else")
+
+        out, payloads = self._dry_run(capsys, ["--profile", "default", "--repo", FORK_REPO])
+
+        assert "profile=default" in out
+        assert list(payloads) == [job.title for job in DISPATCH_JOBS]
+        for payload in payloads.values():
+            assert payload["url"].startswith(f"https://api.github.com/repos/{FORK_REPO}/")
+
+    @pytest.mark.usefixtures("no_session")
+    def test_a_roster_profile_with_no_job_set_falls_back_to_the_default_set(self, clean_env, capsys):
+        clean_env.setenv(setup.ROSTER_PROFILE_ENV, "something-else")
+
+        _, payloads = self._dry_run(capsys, [])
+
+        assert list(payloads) == [job.title for job in DISPATCH_JOBS]
+
+    @pytest.mark.usefixtures("clean_env", "no_session")
+    def test_the_ref_flag_changes_only_the_dispatch_body(self, capsys):
+        _, payloads = self._dry_run(capsys, ["--ref", "experiment"])
+
+        for job in DISPATCH_JOBS:
+            assert payloads[job.title]["extendedData"]["body"] == '{"ref":"experiment"}'
+            assert payloads[job.title]["url"] == desired(job)["url"]
+
+    @pytest.mark.usefixtures("clean_env", "no_session")
+    def test_the_anthropic_profile_without_a_repo_fails_before_any_request(self, capsys):
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--profile", "anthropic_direct"])
+
+        assert excinfo.value.code == 2
+        assert "pass --repo owner/name or set GH_DISPATCH_REPO" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("repo", ["noslash", "a/b/c", "owner/..", "owner/.", "owner/name?x=1", "-owner/name"])
+    @pytest.mark.usefixtures("clean_env", "no_session")
+    def test_a_malformed_repo_is_rejected(self, repo, capsys):
+        with pytest.raises(SystemExit) as excinfo:
+            main([f"--repo={repo}"])
+
+        assert excinfo.value.code == 2
+        assert "--repo must look like owner/name" in capsys.readouterr().err
+
+    @pytest.mark.usefixtures("clean_env", "no_session")
+    def test_an_unknown_profile_flag_is_rejected(self, capsys):
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--profile", "anthropic-direct", "--repo", FORK_REPO])
+
+        assert excinfo.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err
+
+    @pytest.mark.usefixtures("secrets_env")
+    def test_apply_for_the_fork_creates_only_the_anthropic_job_and_prints_no_secret(self, monkeypatch, capsys):
+        api = install_fake_api(monkeypatch, FakeCronJobApi([remote_job(desired(CUP), 501)]))
+
+        assert main(["--profile", "anthropic_direct", "--repo", FORK_REPO, "--apply"]) == 0
+
+        captured = capsys.readouterr()
+        assert captured.out.splitlines() == [
+            "create        id=9001      minutes=2,17,32,47 enabled=true   "
+            "metaculus-bot dispatch: anthropic_direct tournament",
+        ]
+        expected = build_job_payload(ANTHROPIC_TOURNAMENT, FAKE_GH_TOKEN, repo=FORK_REPO)
+        assert api.writes == [("PUT", "/jobs", {"job": expected})]
+        assert api.jobs[501] == remote_job(desired(CUP), 501), "an upstream job in the same account is left alone"
+        for secret in (FAKE_GH_TOKEN, FAKE_API_KEY):
+            assert secret not in captured.out + captured.err
+
+    @pytest.mark.usefixtures("secrets_env")
+    def test_a_second_fork_apply_changes_nothing(self, monkeypatch, capsys):
+        api = install_fake_api(monkeypatch, FakeCronJobApi())
+        argv = ["--profile", "anthropic_direct", "--repo", FORK_REPO, "--apply"]
+
+        assert main(argv) == 0
+        first_writes = list(api.writes)
+        capsys.readouterr()
+        assert main(argv) == 0
+
+        assert api.writes == first_writes
+        assert capsys.readouterr().out.startswith("unchanged")
 
 
 class TestClient:

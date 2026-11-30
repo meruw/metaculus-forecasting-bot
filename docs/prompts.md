@@ -255,6 +255,17 @@ the formatter assigns its own `[N]` markers after link verification. The `markdo
 the native-search provider's model-authored citation style, so this Gemini-only clause does not
 change it.
 
+### `RAW_NEWS_VIEW_BANNER`
+
+Heads the AskNews section of the one forecaster that reads the raw articles on purpose, under
+`ROSTER_PROFILE=anthropic_direct` with `RAW_NEWS_FORECASTER_ENABLED` (docs/anthropic_profile.md
+"Input diversity"). That reader gives up the same five properties of `asknews_summarizer_prompt`
+that the soft-fail path below loses, so the banner hands it the same duties in the same vocabulary:
+date every fact, screen each article against the resolution criteria, apply the window rule. It
+differs from `SUMMARIZER_SOFT_FAIL_BANNER` only in not saying that anything failed, because nothing
+did and a forecaster told its research is degraded discounts it. Not a markdown heading, for the
+reason given below. Pins: `TestTheBanner` in `tests/test_raw_news_forecaster.py`.
+
 ### `SUMMARIZER_SOFT_FAIL_BANNER`
 
 Prepended to the AskNews section when the summarizer soft-fails, so the raw articles are never

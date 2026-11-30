@@ -10,10 +10,24 @@ from typing import Any
 
 from forecasting_tools import GeneralLlm
 
-from metaculus_bot.constants import GEMINI_OUTPUT_TOKEN_LIMIT, OPENROUTER_OUTPUT_TOKEN_LIMIT, PERSONAL_ANTHROPIC_KEY_ENV
+from metaculus_bot.constants import (
+    ANTHROPIC_DIRECT_AT_IMPORT,
+    ANTHROPIC_DIRECT_EFFORT_LEVELS,
+    ANTHROPIC_DIRECT_FABLE_EFFORT_ENV,
+    ANTHROPIC_DIRECT_PREFIX,
+    ANTHROPIC_DIRECT_SUMMARIZER_EFFORT,
+    ANTHROPIC_DIRECT_SUMMARIZER_MODEL,
+    ANTHROPIC_DIRECT_UTILITY_EFFORT,
+    ANTHROPIC_DIRECT_UTILITY_MODEL,
+    GEMINI_OUTPUT_TOKEN_LIMIT,
+    OPENROUTER_OUTPUT_TOKEN_LIMIT,
+    PERSONAL_ANTHROPIC_KEY_ENV,
+)
 from metaculus_bot.fallback_openrouter import DirectAnthropicFallbackLlm, build_llm_with_openrouter_fallback
 
 __all__ = [
+    "ANTHROPIC_DIRECT_BACKTEST_ARMS",
+    "ANTHROPIC_DIRECT_PACING_DROP_ORDER",
     "DISAGREEMENT_ANALYZER_LLM",
     "FORECASTER_LLMS",
     "FORECASTER_MODEL_NAMES",
@@ -67,9 +81,17 @@ def forecaster_role(model: str) -> str:
     """``forecaster:<vendor>`` for an ``openrouter/<vendor>/<model>`` roster slug.
 
     The Fable slot has its own role. Other slots retain their vendor roles so their
-    cost histories remain comparable across model rotations.
+    cost histories remain comparable across model rotations. A direct ``anthropic/<model>``
+    slug (the anthropic_direct profile, three Anthropic members) books Fable and Sonnet
+    under their own roles and Opus under ``forecaster:anthropic``.
     """
     parts = model.split("/")
+    if len(parts) == 2 and f"{parts[0]}/" == ANTHROPIC_DIRECT_PREFIX:
+        if "fable" in parts[1]:
+            return "forecaster:anthropic_fable"
+        if "sonnet" in parts[1]:
+            return "forecaster:anthropic_sonnet"
+        return "forecaster:anthropic"
     if len(parts) < 3 or parts[0] != "openrouter":
         raise ValueError(f"forecaster_role expects an openrouter/<vendor>/<model> slug, got {model!r}")
     if parts[1] == "anthropic" and "fable" in parts[2]:
@@ -162,6 +184,74 @@ FORECASTER_LLMS: list[GeneralLlm] = [
         "openrouter/google/gemini-4-argon", reasoning={"effort": "medium"}, max_tokens=GEMINI_OUTPUT_TOKEN_LIMIT
     ),
 ]
+
+
+# ROSTER_PROFILE=anthropic_direct (docs/anthropic_profile.md): three Anthropic members on the
+# Anthropic API with PERSONAL_ANT_KEY and no OpenRouter fallback, so a failed call drops that
+# member like any other failure and the median runs over the survivors. Ids carry no date suffix.
+# Fable runs at low, not medium: at the tournament's ~100 questions a month the profile has about
+# $1 a question, and Fable at medium (~$0.54) left no room for the web search provider (~$0.10).
+# Unmeasured; the paired backtest that would settle it is in docs/anthropic_profile.md.
+_ANTHROPIC_DIRECT_OPUS_MODEL: str = "anthropic/claude-opus-5-5"
+_ANTHROPIC_DIRECT_FABLE_MODEL: str = "anthropic/claude-fable-5-2"
+_ANTHROPIC_DIRECT_SONNET_MODEL: str = "anthropic/claude-sonnet-5-5"
+ANTHROPIC_DIRECT_FORECASTER_EFFORTS: dict[str, str] = {
+    _ANTHROPIC_DIRECT_OPUS_MODEL: "high",
+    _ANTHROPIC_DIRECT_FABLE_MODEL: "low",
+    _ANTHROPIC_DIRECT_SONNET_MODEL: "high",
+}
+# Spend pacing (constants.SPEND_PACING_LEVELS, docs/anthropic_profile.md "Spend pacing"): the
+# members a run gives up, in order, when the cycle's spend is ahead of the budget. Most expensive
+# first, so each step buys the largest saving; the cheapest member is never dropped.
+ANTHROPIC_DIRECT_PACING_DROP_ORDER: tuple[str, ...] = (_ANTHROPIC_DIRECT_FABLE_MODEL, _ANTHROPIC_DIRECT_OPUS_MODEL)
+# Backtest arms (benchmark.bot_factory.anthropic_direct_model_specs): each roster member at its
+# roster effort, plus Fable one level up. The second Fable arm is the paired comparison behind the
+# Fable-at-low decision above; the table is fixed, so ANTHROPIC_DIRECT_FABLE_EFFORT does not move it.
+ANTHROPIC_DIRECT_BACKTEST_ARMS: tuple[tuple[str, str], ...] = (
+    *ANTHROPIC_DIRECT_FORECASTER_EFFORTS.items(),
+    (_ANTHROPIC_DIRECT_FABLE_MODEL, "medium"),
+)
+
+
+def anthropic_direct_forecaster_efforts() -> dict[str, str]:
+    """The profile's roster efforts with the ``ANTHROPIC_DIRECT_FABLE_EFFORT`` override applied.
+
+    The override exists so the operator can trade Fable's cost against its depth from the
+    workflow file once a week of ``CREDIT_ROLE_SPEND`` lines says what a question really costs.
+    A value outside the API's effort levels fails shut rather than silently running the default.
+    """
+    efforts = dict(ANTHROPIC_DIRECT_FORECASTER_EFFORTS)
+    override = os.getenv(ANTHROPIC_DIRECT_FABLE_EFFORT_ENV, "").strip().lower()
+    if override:
+        if override not in ANTHROPIC_DIRECT_EFFORT_LEVELS:
+            raise ValueError(
+                f"{ANTHROPIC_DIRECT_FABLE_EFFORT_ENV}={override!r} is not an effort level; "
+                f"expected one of {sorted(ANTHROPIC_DIRECT_EFFORT_LEVELS)}"
+            )
+        efforts[_ANTHROPIC_DIRECT_FABLE_MODEL] = override
+    return efforts
+
+
+if ANTHROPIC_DIRECT_AT_IMPORT:
+    FORECASTER_LLMS = [
+        _forecaster_slot(model, reasoning={"effort": effort})
+        for model, effort in anthropic_direct_forecaster_efforts().items()
+    ]
+
+
+def anthropic_direct_backtest_forecasters() -> list[tuple[str, GeneralLlm]]:
+    """``(arm name, forecaster)`` for each of ``ANTHROPIC_DIRECT_BACKTEST_ARMS``, built on demand.
+
+    Built with the roster's own slot builder, so an arm sends exactly what the live member sends
+    (same token cap, timeout, single try and spend role). Arm names read ``<model>@<effort>``, which
+    is what ``backtest.py --include-models`` matches on. Only meaningful under
+    ROSTER_PROFILE=anthropic_direct: on the default roster the slot builder would take a direct
+    Anthropic slug down the OpenRouter path.
+    """
+    return [
+        (f"{model.rsplit('/', 1)[-1]}@{effort}", _forecaster_slot(model, reasoning={"effort": effort}))
+        for model, effort in ANTHROPIC_DIRECT_BACKTEST_ARMS
+    ]
 
 
 def _forecaster_display_name(llm: GeneralLlm) -> str:
@@ -367,3 +457,53 @@ DISAGREEMENT_ANALYZER_LLM: GeneralLlm = build_llm_with_openrouter_fallback(
     reasoning={"effort": "low"},
     **{**UTILITY_MODEL_CONFIG, "allowed_tries": 1},
 )
+
+
+# --- ROSTER_PROFILE=anthropic_direct: every support role on the Anthropic API (docs/anthropic_profile.md) ---
+#
+# Haiku at low effort for extraction, parsing and classification; Sonnet at low effort for the
+# AskNews briefing. The stacker, its fallback and the crux analyzer are unreachable in this
+# profile (constants.ANTHROPIC_DIRECT_FORCED_OFF_FLAGS forces stacking off) and are remapped only
+# so the profile builds no OpenRouter LLM at all. Per-role timeouts and retry counts are kept.
+if ANTHROPIC_DIRECT_AT_IMPORT:
+    SUMMARIZER_LLM = build_llm_with_openrouter_fallback(
+        ANTHROPIC_DIRECT_SUMMARIZER_MODEL,
+        role="summarizer",
+        reasoning={"effort": ANTHROPIC_DIRECT_SUMMARIZER_EFFORT},
+        **{**UTILITY_MODEL_CONFIG, "allowed_tries": 1},
+    )
+    PARSER_LLM = build_llm_with_openrouter_fallback(
+        ANTHROPIC_DIRECT_UTILITY_MODEL,
+        role="parser",
+        reasoning={"effort": ANTHROPIC_DIRECT_UTILITY_EFFORT},
+        **UTILITY_MODEL_CONFIG,
+    )
+    RESEARCHER_LLM = SUMMARIZER_LLM
+    STACKER_LLM = build_llm_with_openrouter_fallback(
+        "anthropic/claude-opus-5-5",
+        role="stacker",
+        reasoning={"effort": "high"},
+        **{**REASONING_MODEL_CONFIG, "allowed_tries": 1},
+    )
+    STACKER_FALLBACK_LLM = build_llm_with_openrouter_fallback(
+        "anthropic/claude-sonnet-5-5",
+        role="stacker_fallback",
+        reasoning={"effort": "high"},
+        **{**REASONING_MODEL_CONFIG, "allowed_tries": 1, "timeout": 300},
+    )
+    DISAGREEMENT_ANALYZER_LLM = build_llm_with_openrouter_fallback(
+        ANTHROPIC_DIRECT_UTILITY_MODEL,
+        role="crux_analyzer",
+        reasoning={"effort": ANTHROPIC_DIRECT_UTILITY_EFFORT},
+        **{**UTILITY_MODEL_CONFIG, "allowed_tries": 1},
+    )
+    MARKET_RANKER_LLM_CONFIG = {
+        **MARKET_RANKER_LLM_CONFIG,
+        "model": ANTHROPIC_DIRECT_UTILITY_MODEL,
+        "reasoning_effort": ANTHROPIC_DIRECT_UTILITY_EFFORT,
+    }
+    MARKET_QUERY_AUTHOR_LLM_CONFIG = {
+        **MARKET_QUERY_AUTHOR_LLM_CONFIG,
+        "model": ANTHROPIC_DIRECT_UTILITY_MODEL,
+        "reasoning_effort": ANTHROPIC_DIRECT_UTILITY_EFFORT,
+    }

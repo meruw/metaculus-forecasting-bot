@@ -7,7 +7,14 @@ from typing import Any
 from forecasting_tools import GeneralLlm, MetaculusQuestion
 
 from metaculus_bot.backtest.scoring import GroundTruth
-from metaculus_bot.constants import ASKNEWS_MAX_CONCURRENCY, LEAKAGE_DETECTOR_MODEL
+from metaculus_bot.constants import (
+    ANTHROPIC_DIRECT_LEAKAGE_DETECTOR_MODEL,
+    ASKNEWS_MAX_CONCURRENCY,
+    LEAKAGE_DETECTOR_EFFORT,
+    LEAKAGE_DETECTOR_MODEL,
+    anthropic_direct_profile_active,
+)
+from metaculus_bot.fallback_openrouter import build_direct_anthropic_llm
 from metaculus_bot.research.providers import choose_provider_with_name
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -20,18 +27,35 @@ def _question_id(question: MetaculusQuestion) -> int:
     return qid
 
 
+def build_leakage_detector_llm() -> GeneralLlm:
+    """The LLM that reads a research bundle next to the known resolution and says whether it leaks.
+
+    The OpenRouter detector on the default roster, exactly as before. Under
+    ROSTER_PROFILE=anthropic_direct it is a direct Anthropic call, booked in the spend ledger
+    under ``leakage_detector``, because that profile has no OpenRouter key to bill.
+    """
+    if anthropic_direct_profile_active():
+        return build_direct_anthropic_llm(
+            ANTHROPIC_DIRECT_LEAKAGE_DETECTOR_MODEL,
+            role="leakage_detector",
+            temperature=None,
+            reasoning={"effort": LEAKAGE_DETECTOR_EFFORT},
+        )
+    # temperature=None defers reasoning models to provider defaults; redundant on
+    # ft 0.2.92 (GeneralLlm ctor default is already None). No top_p. 2026-09-22: effort
+    # low->high and max_tokens=500 removed (operator: this backtest-only screen is not
+    # time-sensitive, and a max_tokens cap crashes calls for no good reason since the
+    # reasoning tokens count against it).
+    return GeneralLlm(model=LEAKAGE_DETECTOR_MODEL, temperature=None, reasoning={"effort": LEAKAGE_DETECTOR_EFFORT})
+
+
 async def screen_research_for_leakage(
     questions: list[MetaculusQuestion],
     ground_truths: dict[int, GroundTruth],
     concurrency: int = ASKNEWS_MAX_CONCURRENCY,
 ) -> tuple[list[MetaculusQuestion], dict[int, GroundTruth], dict[int, str]]:
     research_provider, _ = choose_provider_with_name()
-    # temperature=None defers reasoning models to provider defaults; redundant on
-    # ft 0.2.92 (GeneralLlm ctor default is already None). No top_p. 2026-09-22: effort
-    # low->high and max_tokens=500 removed (operator: this backtest-only screen is not
-    # time-sensitive, and a max_tokens cap crashes calls for no good reason since the
-    # reasoning tokens count against it).
-    detector_llm = GeneralLlm(model=LEAKAGE_DETECTOR_MODEL, temperature=None, reasoning={"effort": "high"})
+    detector_llm = build_leakage_detector_llm()
     semaphore = asyncio.Semaphore(concurrency)
 
     tasks = [

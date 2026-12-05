@@ -76,6 +76,7 @@ from metaculus_bot.research.persistence import ResearchPersistenceWriter
 from metaculus_bot.research.providers import build_anthropic_search_llm
 from metaculus_bot.run_status import RUN_STATUS, record_cli_failure, write_run_status_from_environment
 from metaculus_bot.spend_pacing import apply_pacing, decide_for_run, record_run_spend
+from metaculus_bot.time_utils import _as_utc
 
 logger = logging.getLogger(__name__)
 
@@ -381,8 +382,11 @@ def _closing_soon_source(
 
     For a spot-scored tournament (Market Pulse), where only the forecast standing at close counts:
     a subquestion is left alone until its last ``window_hours``, then forecast once (the mode pins
-    ``skip_previously_forecasted_questions``). A question with no close time is never picked, and
-    ``only_posts`` narrows the pick further. The ``CLOSING_SOON`` marker records what was eligible.
+    ``skip_previously_forecasted_questions``), so in practice it is forecast about ``window_hours``
+    before close. ``close_time`` is the right anchor because Market Pulse sets ``spot_scoring_time``
+    equal to ``scheduled_close_time`` (API-verified on market-pulse-26q4, 2026-12-05). A question with
+    no close time is never picked, and ``only_posts`` narrows the pick further. The ``CLOSING_SOON``
+    marker records what was eligible, by post and by subquestion id.
     """
     current = now or datetime.now(UTC)
     horizon = current + timedelta(hours=window_hours)
@@ -397,16 +401,12 @@ def _closing_soon_source(
     logger.info(
         f"CLOSING_SOON: tournament={tournament_id} window_hours={window_hours:g} "
         f"open={len(open_questions)} eligible={len(eligible)} "
-        f"posts={_post_ids_csv(question.id_of_post for question in eligible)}"
+        f"posts={_post_ids_csv({question.id_of_post for question in eligible})} "
+        f"questions={_post_ids_csv(question.id_of_question for question in eligible)}"
     )
     if not eligible:
         return _forecast_nothing
     return lambda: template_bot.forecast_questions(eligible, return_exceptions=True)
-
-
-def _as_utc(moment: datetime) -> datetime:
-    """``moment`` as an aware UTC datetime; the API's naive timestamps are UTC."""
-    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
 def _question_source(

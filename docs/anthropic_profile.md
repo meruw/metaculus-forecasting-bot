@@ -468,8 +468,10 @@ repository variable `MARKET_PULSE_ENABLED` is `true`.
   quarter, `market-pulse-27q1` next). Its numeric question groups unpack into subquestions that
   open about a week before they close and are scored only on the forecast standing at close, so
   the mode forecasts each subquestion once, inside its last `MARKET_PULSE_FORECAST_WINDOW_HOURS`
-  (12), when the market data the research reads is freshest. The 15-minute cadence gives each
-  subquestion dozens of chances; the `CLOSING_SOON` marker logs what each run found.
+  (4), so in practice about four hours before close, when the market data the research reads is
+  freshest. Later firings inside the window are retries, bounded by the attempt memory; the
+  `CLOSING_SOON` marker logs what each run found. Market Pulse sets `spot_scoring_time` equal to the
+  close (API-verified 2026-12-05), which is what makes close the right anchor.
 - **Same bot.** The step reuses the tournament step's env block (a YAML anchor), so it shares the
   roster, the spend ledger and the attempt memory; pacing therefore counts both. It writes its own
   status file and log, and its failure fails the job.
@@ -574,8 +576,9 @@ ROSTER_PROFILE=anthropic_direct ANTHROPIC_SEARCH_ENABLED=false \
   proceed on the other sources. A turn that ends on `stop_reason: pause_turn` or never searched is rejected by the
   answer floor instead of being passed on. Live runs on 2026-12-01..04 showed the opposite failure too: 5 of 16
   searched turns returned a full 2.7k-4.2k character answer with no citation metadata, and the floor discarded it.
-  An answer of at least `ANTHROPIC_SEARCH_MIN_ANSWER_CHARS` with no citations now carries the list of results the
-  turn read, under `ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER`, so it is kept; a short or search-less turn still fails.
+  An answer of at least `ANTHROPIC_SEARCH_MIN_UNCITED_ANSWER_CHARS` (1000) with no citations now carries the list of
+  results the turn read, under `ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER`, so it is kept and logged as
+  `ANTHROPIC_SEARCH_UNCITED`; a shorter (paused) or search-less turn still fails.
 - **The fork's dispatcher and the bot-state steps have never run.** The setup script is tested against a fake
   cron-job.org API and upstream has used the same job shape since 2026-09, but no job points at this fork yet. Also
   untested on GitHub's side: that `actions/cache@v5` restores by prefix as documented, and that the artifact listing

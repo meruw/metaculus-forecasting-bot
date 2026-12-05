@@ -78,6 +78,7 @@ incidents behind the design.
 | `RUN_STATUS_JSON` | `run_status.py:write_run_status_from_environment` | Exact safe structured status JSON for source, model, and publication evidence. |
 | `RUN_ALERTABLE_SUMMARY` (matches the log line `Run completed ... with N alertable ...`) | `cli.py` | The end-of-run alertable breakdown, emitted on every path. |
 | `ONLY_POSTS` | `cli.py:_tournament_source` | The `--only-posts` smoke filter, one line per run that set it. |
+| `ANTHROPIC_SEARCH_UNCITED` | `research/providers.py:invoke_search_with_sources` | Per search turn, anthropic_direct only: a full answer with no citations kept the list of results it read. |
 | `CLOSING_SOON` | `cli.py:_closing_soon_source` | Market Pulse mode, one line per run: the open subquestions inside the forecast window. |
 | `QUESTION_CAP_FORFEIT` | `forecaster.py:forecast_questions` | The `max_questions_per_run` cap. |
 | `QUESTION_ATTEMPT_SKIP` | `attempt_memory.py:drop_exhausted` | Per-question: the attempt memory held a question back, at its cap (a forfeit) or inside the retry gap. |
@@ -1216,11 +1217,20 @@ questions the filter left out. It is what says which question a one-question pai
 `requested` / `matched` are comma-separated post ids (a lone id coerces to int, several stay one
 string) and an empty match is `none`.
 
+### ANTHROPIC_SEARCH_UNCITED
+
+A Claude web-search turn (`research/providers.py:invoke_search_with_sources`) whose answer came back
+with no citation metadata but at least `ANTHROPIC_SEARCH_MIN_UNCITED_ANSWER_CHARS` of text: the answer
+kept, under `ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER`, the list of results the turn read. `chars` is
+the answer's length and `results` the number of distinct result URLs listed. Before this fallback
+these turns failed the answer floor (5 of 16 searched turns on 2026-12-01..04).
+
 ### CLOSING_SOON
 
 The Market Pulse window (`cli.py:_closing_soon_source`), one line per `--mode market_pulse` run: the
 tournament slug, `MARKET_PULSE_FORECAST_WINDOW_HOURS`, how many questions the tournament held open,
-how many close inside the window, and their post ids (`none` when empty). The subquestions are
+how many close inside the window, their post ids (deduplicated: a group's subquestions share one
+post) and their subquestion ids (`none` when empty). The subquestions are
 spot-scored at close, so each is forecast once inside the window; a subquestion that closed without
 ever appearing as eligible was missed.
 

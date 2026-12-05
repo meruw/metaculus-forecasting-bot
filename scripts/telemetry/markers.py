@@ -636,11 +636,17 @@ MARKER_SPECS: list[MarkerSpec] = [
         re.compile(r"ONLY_POSTS:\s*requested=(?P<requested>\S+)\s+matched=(?P<matched>\S+)\s+dropped=(?P<dropped>\d+)"),
     ),
     MarkerSpec(
+        "anthropic_search_uncited",
+        # Why: how often a search answer arrived with no citations and kept the results it read. Receipt: docs/telemetry_markers.md "ANTHROPIC_SEARCH_UNCITED".
+        re.compile(r"ANTHROPIC_SEARCH_UNCITED:\s*chars=(?P<chars>\d+)\s+results=(?P<results>\d+)"),
+    ),
+    MarkerSpec(
         "closing_soon",
         # Why: which spot-scored subquestions a Market Pulse run found inside its window. Receipt: docs/telemetry_markers.md "CLOSING_SOON".
         re.compile(
             r"CLOSING_SOON:\s*tournament=(?P<tournament>\S+)\s+window_hours=(?P<window_hours>[\d.]+)"
             r"\s+open=(?P<open>\d+)\s+eligible=(?P<eligible>\d+)\s+posts=(?P<posts>\S+)"
+            r"\s+questions=(?P<questions>\S+)"
         ),
     ),
     MarkerSpec(

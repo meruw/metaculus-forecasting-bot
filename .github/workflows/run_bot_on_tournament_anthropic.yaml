@@ -64,6 +64,9 @@ jobs:
     # Playwright cap + setup + upload + margin. A cap at or below 60 would kill a
     # slow-but-recovering run in the second it was about to publish, which is the
     # forfeit we are trying to prevent. Worst job measured in the era: 11.3 min.
+    # Not raised for the opt-in Market Pulse step: that step has its own short cap instead, because
+    # a longer job cap would let a hung pass hold the concurrency group the tournament's 3-hour
+    # question windows depend on.
     timeout-minutes: 80
     # Least privilege for the job that holds the API keys: read the code, and read this
     # repository's artifacts (the spend ledger's fallback copy below). Caches and artifact
@@ -270,11 +273,22 @@ jobs:
         id: run_bot_market_pulse
         if: ${{ !cancelled() && vars.MARKET_PULSE_ENABLED == 'true' }}
         shell: bash
-        timeout-minutes: 70
+        # Short on purpose: a pass normally takes minutes, and a hang must not hold the concurrency
+        # group that tournament questions (open 3 hours) need. A killed pass fails this step, and the
+        # subquestion is retried on a later firing inside its window, within the attempt memory's cap.
+        timeout-minutes: 20
         run: |
           mkdir -p run_logs
-          FORECAST_RUN_STATUS_PATH=run_logs/market_pulse_status.json             uv run --frozen --no-dev python main.py --mode market_pulse 2>&1             | tee "run_logs/market_pulse_${GITHUB_RUN_ID}_$(date -u +%Y%m%dT%H%M%SZ).log"
+          FORECAST_RUN_STATUS_PATH=run_logs/market_pulse_status.json \
+            uv run --frozen --no-dev python main.py --mode market_pulse 2>&1 \
+            | tee "run_logs/market_pulse_${GITHUB_RUN_ID}_$(date -u +%Y%m%dT%H%M%SZ).log"
         env: *bot_env
+      # The run summary below reads only the tournament step's status file, so a red Market Pulse
+      # pass would otherwise surface as an unexplained job failure. Names it instead.
+      - name: Flag a failed Market Pulse pass
+        if: ${{ always() && steps.run_bot_market_pulse.outcome == 'failure' }}
+        timeout-minutes: 1
+        run: echo "::error title=Market Pulse pass failed::See run_logs/market_pulse_status.json and the market_pulse log in the research artifact."
       # Saved only when the run changed a file (the bot leaves both alone otherwise), so the cache
       # gains one small entry per run that did something, not one per poll.
       - name: Save the bot state

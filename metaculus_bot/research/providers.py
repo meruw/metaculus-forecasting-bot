@@ -29,6 +29,7 @@ from metaculus_bot.constants import (
     ANTHROPIC_SEARCH_MAX_USES_DEFAULT,
     ANTHROPIC_SEARCH_MAX_USES_ENV,
     ANTHROPIC_SEARCH_MIN_ANSWER_CHARS,
+    ANTHROPIC_SEARCH_MIN_UNCITED_ANSWER_CHARS,
     ANTHROPIC_SEARCH_MODEL_ENV,
     ANTHROPIC_SEARCH_RETRY_BACKOFFS,
     ANTHROPIC_SEARCH_TOOL_BASIC,
@@ -601,8 +602,9 @@ async def invoke_search_with_sources(llm: GeneralLlm, prompt: str) -> str:
 
     The same request ``GeneralLlm.invoke`` would send (its model, effort, tools and spend-role
     metadata all live in ``litellm_kwargs``), read directly so the citations are not dropped.
-    A full-length answer with no citation metadata gets the list of results the turn read
-    instead; a short one gets nothing, so a paused or search-less turn still fails the floor.
+    An answer of at least ``ANTHROPIC_SEARCH_MIN_UNCITED_ANSWER_CHARS`` with no citation metadata
+    gets the list of results the turn read instead (logged as ``ANTHROPIC_SEARCH_UNCITED``); a
+    shorter one gets nothing, so a paused or search-less turn still fails the floor.
     """
     import litellm  # noqa: PLC0415  # late import: tests patch litellm's transport, not this module
 
@@ -612,8 +614,10 @@ async def invoke_search_with_sources(llm: GeneralLlm, prompt: str) -> str:
     text = message.content if isinstance(message.content, str) else ""
     fields = getattr(message, "provider_specific_fields", None) or {}
     sources = format_cited_sources(fields.get("citations"))
-    if not sources and len(text.strip()) >= ANTHROPIC_SEARCH_MIN_ANSWER_CHARS:
+    if not sources and len(text.strip()) >= ANTHROPIC_SEARCH_MIN_UNCITED_ANSWER_CHARS:
         sources = format_searched_sources(fields.get("web_search_results"))
+        if sources:
+            logger.info("ANTHROPIC_SEARCH_UNCITED: chars=%d results=%d", len(text.strip()), sources.count("\n- ["))
     return text + sources
 
 

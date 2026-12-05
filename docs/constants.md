@@ -66,6 +66,20 @@ coverage-scaled peer score and no spot peer, unlike the bot tournament's spot_pe
 `performance_analysis/platform_scores.py` already keeps the two in separate sort tiers, so do not
 pool them on one score field.
 
+### MARKET_PULSE_ID, MARKET_PULSE_FORECAST_WINDOW_HOURS
+
+`MARKET_PULSE_ID` is the slug of Metaculus's quarterly Market Pulse Challenge (`market-pulse-26q4`,
+then `market-pulse-27q1`), which pays bot accounts; re-point it each quarter. Read only by
+`--mode market_pulse` (`cli.py:_closing_soon_source`), which the anthropic workflow runs when the
+repository variable `MARKET_PULSE_ENABLED` is `true`.
+
+`MARKET_PULSE_FORECAST_WINDOW_HOURS` (4) is how long before a subquestion's close it becomes
+eligible; with the re-spend guard on, the first firing inside the window forecasts it, so in
+practice it is forecast about this long before close. The subquestions are spot-scored at close:
+`spot_scoring_time` equals `scheduled_close_time` on market-pulse-26q4 (API-verified 2026-12-05).
+4 h puts the Monday 03:00-04:00 UTC closes after Sunday's futures open and leaves room for the
+attempt memory's three tries 40 minutes apart.
+
 ### MANTIC_HOST, MANTIC_SITE_URL, MANTIC_API_BASE_URL, MANTIC_TOURNAMENT_ID, MANTIC_TOURNAMENT_END_DATE
 
 The Mantic "Crucible" competition at competitions.mantic.com, a fork of the open-source Metaculus

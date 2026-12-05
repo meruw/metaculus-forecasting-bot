@@ -20,8 +20,8 @@ from scripts.telemetry.markers import MARKER_SPECS
 _NOW = datetime(2026, 12, 6, 18, 0, tzinfo=UTC)
 
 
-def _question(post_id: int, close_time: datetime | None) -> SimpleNamespace:
-    return SimpleNamespace(id_of_post=post_id, close_time=close_time)
+def _question(post_id: int, close_time: datetime | None, question_id: int | None = None) -> SimpleNamespace:
+    return SimpleNamespace(id_of_post=post_id, id_of_question=question_id or post_id * 10, close_time=close_time)
 
 
 def _bot(*questions: SimpleNamespace) -> MagicMock:
@@ -67,7 +67,12 @@ class TestClosingSoonSource:
 
     def test_the_marker_line_is_the_one_the_harvester_reads(self, caplog: pytest.LogCaptureFixture) -> None:
         """Seam pin: the archive keys off the exact spelling (scripts/telemetry/markers.py)."""
-        bot = _bot(_question(7, _NOW + timedelta(hours=3)), _question(8, _NOW + timedelta(days=2)))
+        # Two subquestions of one group share a post: the post is listed once, the subquestions both.
+        bot = _bot(
+            _question(7, _NOW + timedelta(hours=3), 71),
+            _question(7, _NOW + timedelta(hours=3), 72),
+            _question(8, _NOW + timedelta(days=2), 81),
+        )
 
         with caplog.at_level(logging.INFO, logger="metaculus_bot.cli"):
             _closing_soon_source(bot, MARKET_PULSE_ID, None, window_hours=12, now=_NOW)
@@ -77,9 +82,10 @@ class TestClosingSoonSource:
         assert match is not None, line
         assert match.group("tournament") == MARKET_PULSE_ID
         assert match.group("window_hours") == "12"
-        assert match.group("open") == "2"
-        assert match.group("eligible") == "1"
+        assert match.group("open") == "3"
+        assert match.group("eligible") == "2"
         assert match.group("posts") == "7"
+        assert match.group("questions") == "71,72"
 
 
 class TestMarketPulseMode:

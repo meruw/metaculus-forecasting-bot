@@ -92,7 +92,7 @@ class TestCliRoleSpendWiring:
         bot.forecast_on_tournament = AsyncMock(return_value=["report"])
         # market_pulse picks questions by close time, so it needs one inside its window.
         bot.metaculus_client.get_all_open_questions_from_tournament.return_value = [
-            SimpleNamespace(id_of_post=1, close_time=datetime.now(UTC) + timedelta(hours=1))
+            SimpleNamespace(id_of_post=1, id_of_question=10, close_time=datetime.now(UTC) + timedelta(hours=1))
         ]
         drained = AsyncMock()
 

@@ -31,9 +31,11 @@ METACULUS_CUP_ID: str = "metaculus-cup-fall-2026"
 # bot or a human). Re-point the slug each quarter (market-pulse-27q1 next, expected January 2027).
 MARKET_PULSE_ID: str = "market-pulse-26q4"
 # Its numeric subquestions open about a week before they close and are scored only on the forecast
-# standing at close (spot scoring), so each one is forecast once, inside this many hours of its close,
-# when the market data the research reads is freshest. The 15-minute cadence gives ~48 chances.
-MARKET_PULSE_FORECAST_WINDOW_HOURS: float = 12.0
+# standing at close (spot scoring), so each one is forecast once, on the first firing inside this many
+# hours of its close: in practice about this long before close. 4 h puts the Monday 03:00-04:00 UTC
+# closes after Sunday's futures open, keeps a weekday close inside the US session's information, and
+# still leaves room for the attempt memory's 3 tries 40 minutes apart (QUESTION_MAX_ATTEMPTS).
+MARKET_PULSE_FORECAST_WINDOW_HOURS: float = 4.0
 
 # Mantic's Crucible competition, a Metaculus fork. Receipt: docs/constants.md "MANTIC_HOST".
 MANTIC_HOST: str = "competitions.mantic.com"
@@ -518,6 +520,9 @@ ANTHROPIC_SEARCH_MIN_ANSWER_CHARS: int = 200
 # carried no citation metadata. Live runs (2026-12-01..04) showed 5 of 16 searched answers of
 # 2.7k-4.2k chars arriving uncited, which the floor above then discarded as "no link".
 ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER: str = "Search results read (the answer did not cite them claim by claim):"
+# The least an uncited answer must be to get that fallback list. Higher than the cited floor above:
+# the uncited answers seen live ran 2.7k-4.2k chars, while a paused turn's partial text can pass 200.
+ANTHROPIC_SEARCH_MIN_UNCITED_ANSWER_CHARS: int = 1000
 
 # --- Resolution-Source Fetcher (Tier 1) ---
 

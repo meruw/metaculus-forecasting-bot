@@ -5,6 +5,7 @@ that OpenAI native search holds on the default roster. Everything here is offlin
 captured at litellm's HTTP handler, and the one response-shaped test hands back a canned body.
 """
 
+import logging
 from collections.abc import Iterator
 from typing import Any
 from unittest.mock import MagicMock
@@ -27,6 +28,7 @@ from metaculus_bot.credit_telemetry import (
 )
 from metaculus_bot.research import providers
 from metaculus_bot.research.orchestrator import ResearchOrchestrator
+from scripts.telemetry.markers import MARKER_SPECS
 from tests.anthropic_direct_fakes import (
     FAKE_ANT_KEY,
     anthropic_error_body,
@@ -560,19 +562,40 @@ class TestCitedSources:
         )
 
     async def test_an_uncited_full_answer_lists_the_results_it_read_and_passes_the_floor(
-        self, monkeypatch: pytest.MonkeyPatch, profile_env: None
+        self, monkeypatch: pytest.MonkeyPatch, profile_env: None, caplog: pytest.LogCaptureFixture
     ) -> None:
         # Live 2026-12-01..04: 5 of 16 searched answers (2.7k-4.2k chars) came back with no citations.
-        answer = "The agency reported 42 on 2026-11-20, per its latest report. " + _FILLER
+        answer = "The agency reported 42 on 2026-11-20, per its latest report. " + _FILLER * 4
+        assert len(answer) >= c.ANTHROPIC_SEARCH_MIN_UNCITED_ANSWER_CHARS
         body = web_search_response(text=answer, searches=1, input_tokens=5000, output_tokens=40, citations=False)
         capture_anthropic_request(monkeypatch, response_body=body)
         monkeypatch.setattr(providers, "record_raw_research", MagicMock())
 
-        result = await providers.anthropic_search_provider()(_question())
+        with caplog.at_level(logging.INFO, logger=providers.logger.name):
+            result = await providers.anthropic_search_provider()(_question())
 
         assert answer.strip() in result
         assert f"{c.ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER}\n- [Report](https://example.org/report)" in result
         assert "Sources:\n" not in result
+        line = next(m for m in caplog.messages if m.startswith("ANTHROPIC_SEARCH_UNCITED:"))
+        match = next(s for s in MARKER_SPECS if s.name == "anthropic_search_uncited").regex.search(line)
+        assert match is not None, line
+        assert match.group("results") == "1"
+        # The text litellm returns includes the "Searching. " preamble block, so compare to its length.
+        assert int(match.group("chars")) >= len(answer.strip())
+
+    async def test_a_paused_partial_answer_below_the_uncited_floor_still_fails(
+        self, monkeypatch: pytest.MonkeyPatch, profile_env: None
+    ) -> None:
+        # Past the 200-char cited floor but short of the uncited one: a pause mid-answer, not research.
+        partial = "Early results suggest the figure rose in November, and analysts expect more. " * 4
+        assert c.ANTHROPIC_SEARCH_MIN_ANSWER_CHARS < len(partial) < c.ANTHROPIC_SEARCH_MIN_UNCITED_ANSWER_CHARS
+        body = web_search_response(text=partial, searches=1, input_tokens=5000, output_tokens=40, citations=False)
+        capture_anthropic_request(monkeypatch, response_body=body)
+        monkeypatch.setattr(providers, "record_raw_research", MagicMock())
+
+        with pytest.raises(RuntimeError, match="no link"):
+            await providers.anthropic_search_provider()(_question())
 
     async def test_a_short_uncited_turn_gets_no_result_list_and_still_fails(
         self, monkeypatch: pytest.MonkeyPatch, profile_env: None

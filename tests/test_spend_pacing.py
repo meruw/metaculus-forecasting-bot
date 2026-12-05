@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +25,14 @@ from forecasting_tools import GeneralLlm
 from metaculus_bot import constants as c
 from metaculus_bot import spend_pacing
 from metaculus_bot.cli import main as cli_main
+from metaculus_bot.credit_telemetry import reset_donated_key_state_cache
+from metaculus_bot.fallback_openrouter import (
+    reset_credit_key_fallback_count,
+    reset_donated_404_fallback_count,
+    reset_generic_key_fallback_count,
+)
 from metaculus_bot.llm_configs import ANTHROPIC_DIRECT_FORECASTER_EFFORTS, ANTHROPIC_DIRECT_PACING_DROP_ORDER
+from metaculus_bot.mantic import reset_post_drop_count
 from scripts.telemetry.markers import MARKER_SPECS
 from tests.cli_test_helpers import _cli_main_test_mode, _forecaster_class, asyncio_run_stub
 
@@ -447,6 +455,26 @@ class TestRecordingARun:
 
 class TestCliWiring:
     """``cli.main`` decides before it builds the bot and records after the run, on every path."""
+
+    @pytest.fixture(autouse=True)
+    def _zero_cli_run_counters(self) -> Iterator[None]:
+        """The process-global fallback counters cli exits on, zeroed as ``tests/cli/conftest.py`` does.
+
+        This class sits outside ``tests/cli/``, so without it an earlier test's personal-key
+        fallbacks leak in and turn the run's clean exit into ``SystemExit: 1`` (seen in CI).
+        """
+        resets = (
+            reset_generic_key_fallback_count,
+            reset_donated_404_fallback_count,
+            reset_credit_key_fallback_count,
+            reset_donated_key_state_cache,
+            reset_post_drop_count,
+        )
+        for reset in resets:
+            reset()
+        yield
+        for reset in resets:
+            reset()
 
     def test_the_paced_roster_is_what_the_forecaster_is_built_with(self, profile: Path) -> None:
         _write(

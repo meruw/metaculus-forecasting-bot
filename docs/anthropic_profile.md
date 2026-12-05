@@ -553,7 +553,10 @@ ROSTER_PROFILE=anthropic_direct ANTHROPIC_SEARCH_ENABLED=false \
 - **Web search is untested against the live API.** See "Anthropic web search" for what is and is not verified. A
   failure costs nothing but the search: the provider is marked errored (which reddens the run) and the forecasters
   proceed on the other sources. A turn that ends on `stop_reason: pause_turn` or never searched is rejected by the
-  answer floor instead of being passed on.
+  answer floor instead of being passed on. Live runs on 2026-12-01..04 showed the opposite failure too: 5 of 16
+  searched turns returned a full 2.7k-4.2k character answer with no citation metadata, and the floor discarded it.
+  An answer of at least `ANTHROPIC_SEARCH_MIN_ANSWER_CHARS` with no citations now carries the list of results the
+  turn read, under `ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER`, so it is kept; a short or search-less turn still fails.
 - **The fork's dispatcher and the bot-state steps have never run.** The setup script is tested against a fake
   cron-job.org API and upstream has used the same job shape since 2026-09, but no job points at this fork yet. Also
   untested on GitHub's side: that `actions/cache@v5` restores by prefix as documented, and that the artifact listing

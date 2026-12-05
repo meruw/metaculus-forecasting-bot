@@ -235,9 +235,17 @@ class TestSearchAnswerFloor:
     """
 
     async def _answer(
-        self, monkeypatch: pytest.MonkeyPatch, text: str, stop_reason: str = "end_turn", *, citations: bool = False
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        text: str,
+        stop_reason: str = "end_turn",
+        *,
+        citations: bool = False,
+        searches: int = 1,
     ) -> str:
-        body = web_search_response(text=text, searches=1, input_tokens=5000, output_tokens=40, citations=citations)
+        body = web_search_response(
+            text=text, searches=searches, input_tokens=5000, output_tokens=40, citations=citations
+        )
         body["stop_reason"] = stop_reason
         capture_anthropic_request(monkeypatch, response_body=body)
         monkeypatch.setattr(providers, "record_raw_research", MagicMock())
@@ -249,11 +257,13 @@ class TestSearchAnswerFloor:
         with pytest.raises(RuntimeError, match="no cited research"):
             await self._answer(monkeypatch, "Let me search for the latest figures.", stop_reason="pause_turn")
 
-    async def test_a_long_answer_without_a_single_link_is_rejected(
+    async def test_a_long_answer_from_a_turn_that_never_searched_is_rejected(
         self, monkeypatch: pytest.MonkeyPatch, profile_env: None
     ) -> None:
         with pytest.raises(RuntimeError, match="no link"):
-            await self._answer(monkeypatch, "I could not run any search, but from memory the figure was 42. " * 10)
+            await self._answer(
+                monkeypatch, "I could not run any search, but from memory the figure was 42. " * 10, searches=0
+            )
 
     async def test_a_cited_answer_passes(self, monkeypatch: pytest.MonkeyPatch, profile_env: None) -> None:
         answer = "The agency reported 42 [Report](https://example.org/report). " + _FILLER
@@ -548,6 +558,54 @@ class TestCitedSources:
         assert providers.format_cited_sources(citations) == (
             "\n\nSources:\n- [A (draft)](https://a.example/x)\n- [https://b.example/y](https://b.example/y)"
         )
+
+    async def test_an_uncited_full_answer_lists_the_results_it_read_and_passes_the_floor(
+        self, monkeypatch: pytest.MonkeyPatch, profile_env: None
+    ) -> None:
+        # Live 2026-12-01..04: 5 of 16 searched answers (2.7k-4.2k chars) came back with no citations.
+        answer = "The agency reported 42 on 2026-11-20, per its latest report. " + _FILLER
+        body = web_search_response(text=answer, searches=1, input_tokens=5000, output_tokens=40, citations=False)
+        capture_anthropic_request(monkeypatch, response_body=body)
+        monkeypatch.setattr(providers, "record_raw_research", MagicMock())
+
+        result = await providers.anthropic_search_provider()(_question())
+
+        assert answer.strip() in result
+        assert f"{c.ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER}\n- [Report](https://example.org/report)" in result
+        assert "Sources:\n" not in result
+
+    async def test_a_short_uncited_turn_gets_no_result_list_and_still_fails(
+        self, monkeypatch: pytest.MonkeyPatch, profile_env: None
+    ) -> None:
+        # A paused turn that searched but wrote only a preamble must not pass on the result list alone.
+        body = web_search_response(
+            text="Let me look that up.", searches=1, input_tokens=5000, output_tokens=8, citations=False
+        )
+        capture_anthropic_request(monkeypatch, response_body=body)
+        monkeypatch.setattr(providers, "record_raw_research", MagicMock())
+
+        with pytest.raises(RuntimeError, match="no link"):
+            await providers.anthropic_search_provider()(_question())
+
+    def test_searched_sources_keep_only_web_search_results(self) -> None:
+        results = [
+            {
+                "type": "web_search_tool_result",
+                "content": [
+                    {"type": "web_search_result", "url": "https://a.example/x", "title": "A"},
+                    {"type": "web_search_result", "url": "https://a.example/x", "title": "A again"},
+                    {"type": "web_search_result", "url": "ftp://b.example/y", "title": "B"},
+                ],
+            },
+            {"type": "web_search_tool_result", "content": {"type": "web_search_tool_result_error"}},
+            {"type": "web_fetch_tool_result", "content": [{"type": "web_search_result", "url": "https://c.example"}]},
+            "junk",
+        ]
+        assert providers.format_searched_sources(results) == (
+            f"\n\n{c.ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER}\n- [A](https://a.example/x)"
+        )
+        assert providers.format_searched_sources(None) == ""
+        assert providers.format_searched_sources([]) == ""
 
     def test_no_citations_adds_nothing(self) -> None:
         assert providers.format_cited_sources(None) == ""

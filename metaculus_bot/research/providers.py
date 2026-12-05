@@ -35,6 +35,7 @@ from metaculus_bot.constants import (
     ANTHROPIC_SEARCH_TOOL_DYNAMIC,
     ANTHROPIC_SEARCH_TOOL_VERSION_ENV,
     ANTHROPIC_SEARCH_TOOL_VERSIONS,
+    ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER,
     ASKNEWS_API_KEY_ENV,
     ASKNEWS_BACKOFF_SECS,
     ASKNEWS_CLIENT_ID_ENV,
@@ -545,19 +546,46 @@ def format_cited_sources(citations: object) -> str:
     """
     if not isinstance(citations, list):
         return ""
+    entries = [
+        citation
+        for block in citations
+        for citation in (block if isinstance(block, list) else [block])
+        if isinstance(citation, dict)
+    ]
+    return _markdown_source_list(entries, "Sources:")
+
+
+def format_searched_sources(web_search_results: object) -> str:
+    """A markdown list of the results a search turn read, or "" when it read none.
+
+    The fallback for an answer that came back with no citation metadata: litellm exposes the
+    ``web_search_tool_result`` blocks as ``message.provider_specific_fields["web_search_results"]``,
+    each holding the ``web_search_result`` entries (url, title) the model was shown.
+    """
+    if not isinstance(web_search_results, list):
+        return ""
+    entries: list[dict[str, Any]] = []
+    for block in web_search_results:
+        if not isinstance(block, dict) or block.get("type") != "web_search_tool_result":
+            continue
+        content = block.get("content")
+        if isinstance(content, list):  # an errored search carries an error object here instead
+            entries.extend(e for e in content if isinstance(e, dict) and e.get("type") == "web_search_result")
+    return _markdown_source_list(entries, ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER)
+
+
+def _markdown_source_list(entries: list[dict[str, Any]], header: str) -> str:
+    """``header`` and one deduplicated markdown link per http(s) ``url`` in ``entries``, or ""."""
     seen: dict[str, str] = {}
-    for block in citations:
-        for citation in block if isinstance(block, list) else [block]:
-            if not isinstance(citation, dict):
-                continue
-            url = citation.get("url")
-            if isinstance(url, str) and url.startswith(("http://", "https://")) and url not in seen:
-                title = citation.get("title")
-                seen[url] = title.strip() if isinstance(title, str) and title.strip() else url
+    for entry in entries:
+        url = entry.get("url")
+        if isinstance(url, str) and url.startswith(("http://", "https://")) and url not in seen:
+            title = entry.get("title")
+            seen[url] = title.strip() if isinstance(title, str) and title.strip() else url
     if not seen:
         return ""
     lines = [f"- [{title.replace('[', '(').replace(']', ')')}]({url})" for url, title in seen.items()]
-    return "\n\nSources:\n" + "\n".join(lines)
+    return f"\n\n{header}\n" + "\n".join(lines)
 
 
 async def invoke_search_with_sources(llm: GeneralLlm, prompt: str) -> str:
@@ -565,6 +593,8 @@ async def invoke_search_with_sources(llm: GeneralLlm, prompt: str) -> str:
 
     The same request ``GeneralLlm.invoke`` would send (its model, effort, tools and spend-role
     metadata all live in ``litellm_kwargs``), read directly so the citations are not dropped.
+    A full-length answer with no citation metadata gets the list of results the turn read
+    instead; a short one gets nothing, so a paused or search-less turn still fails the floor.
     """
     import litellm  # noqa: PLC0415  # late import: tests patch litellm's transport, not this module
 
@@ -573,7 +603,10 @@ async def invoke_search_with_sources(llm: GeneralLlm, prompt: str) -> str:
     message = response.choices[0].message  # type: ignore[union-attr]
     text = message.content if isinstance(message.content, str) else ""
     fields = getattr(message, "provider_specific_fields", None) or {}
-    return text + format_cited_sources(fields.get("citations"))
+    sources = format_cited_sources(fields.get("citations"))
+    if not sources and len(text.strip()) >= ANTHROPIC_SEARCH_MIN_ANSWER_CHARS:
+        sources = format_searched_sources(fields.get("web_search_results"))
+    return text + sources
 
 
 _LINK_RE = re.compile(r"https?://", re.IGNORECASE)

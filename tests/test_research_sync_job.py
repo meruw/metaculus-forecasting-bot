@@ -161,9 +161,12 @@ def _run_bot_env(workflow: dict) -> dict[str, str]:
         for step in job.get("steps", [])
         if "main.py" in str(step.get("run", ""))
     ]
-    assert len(bot_steps) == 1, f"expected exactly one step invoking main.py, got {len(bot_steps)}"
-    job, step = bot_steps[0]
-    return {**(job.get("env") or {}), **(step.get("env") or {})}
+    # A workflow may run main.py in more than one step (the anthropic one adds a Market Pulse
+    # pass); every such step must run under the same env, or one mode would run a different bot.
+    assert bot_steps, "expected a step invoking main.py"
+    envs = [{**(job.get("env") or {}), **(step.get("env") or {})} for job, step in bot_steps]
+    assert all(env == envs[0] for env in envs), "the steps invoking main.py run under different env"
+    return envs[0]
 
 
 # Artifacts a bot workflow uploads that are NOT its research: the anthropic_direct workflow's

@@ -99,7 +99,8 @@ def web_search_response(
 
     The block sequence is the documented one: thinking, a preamble, the ``server_tool_use`` call,
     its ``web_search_tool_result`` and the cited answer. ``citations=False`` drops the answer's
-    citation metadata, as a turn that never searched would.
+    citation metadata, and ``searches=0`` drops the search call and its results, as a turn that
+    never searched would.
     """
     answer_block: dict[str, Any] = {"type": "text", "text": text}
     if citations:
@@ -112,6 +113,22 @@ def web_search_response(
                 "cited_text": "42",
             }
         ]
+    search_blocks: list[dict[str, Any]] = [
+        {"type": "server_tool_use", "id": "srvtoolu_fake", "name": "web_search", "input": {"query": "q"}},
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_fake",
+            "content": [
+                {
+                    "type": "web_search_result",
+                    "url": "https://example.org/report",
+                    "title": "Report",
+                    "encrypted_content": "enc",
+                    "page_age": "2026-11-20",
+                }
+            ],
+        },
+    ]
     return {
         "id": "msg_offline_fake",
         "type": "message",
@@ -120,20 +137,7 @@ def web_search_response(
         "content": [
             {"type": "thinking", "thinking": "", "signature": "sig"},
             {"type": "text", "text": "Searching. "},
-            {"type": "server_tool_use", "id": "srvtoolu_fake", "name": "web_search", "input": {"query": "q"}},
-            {
-                "type": "web_search_tool_result",
-                "tool_use_id": "srvtoolu_fake",
-                "content": [
-                    {
-                        "type": "web_search_result",
-                        "url": "https://example.org/report",
-                        "title": "Report",
-                        "encrypted_content": "enc",
-                        "page_age": "2026-11-20",
-                    }
-                ],
-            },
+            *(search_blocks if searches > 0 else []),
             answer_block,
         ],
         "stop_reason": "end_turn",

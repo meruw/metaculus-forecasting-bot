@@ -506,6 +506,10 @@ ANTHROPIC_SEARCH_RETRY_BACKOFFS: tuple[float, ...] = (2.0, 15.0, 45.0)
 # stop, so without this floor a bare preamble ("Let me search for that.") became the web research
 # section. A real answer to the research prompt runs to thousands of characters with inline links.
 ANTHROPIC_SEARCH_MIN_ANSWER_CHARS: int = 200
+# Heading for the fallback source list built from the results a search turn read when its answer
+# carried no citation metadata. Live runs (2026-12-01..04) showed 5 of 16 searched answers of
+# 2.7k-4.2k chars arriving uncited, which the floor above then discarded as "no link".
+ANTHROPIC_SEARCH_UNCITED_SOURCES_HEADER: str = "Search results read (the answer did not cite them claim by claim):"
 
 # --- Resolution-Source Fetcher (Tier 1) ---
 

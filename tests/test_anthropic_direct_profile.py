@@ -419,18 +419,19 @@ def bundled_model_map() -> Iterator[None]:
 
 
 class TestModelMapBackfill:
-    async def test_without_the_backfill_litellm_drops_fables_effort(
+    async def test_the_locked_litellm_keeps_fables_effort_even_without_the_backfill(
         self, monkeypatch: pytest.MonkeyPatch, bundled_model_map: None
     ) -> None:
-        """The hazard itself: a plain GeneralLlm for a model the map does not know loses its effort
-        under ``drop_params``, with no error. If this starts failing, litellm changed and the
-        backfill can be retired."""
+        """The original hazard (a model missing from the map losing its effort under ``drop_params``)
+        no longer reproduces with the locked litellm: CI on 2026-12-04 saw ``output_config`` sent
+        without the backfill. The backfill stays for its prices (the spend ledger reads them) and in
+        case a later litellm regresses; if this starts failing, the backfill is load-bearing again."""
         monkeypatch.setattr(litellm, "drop_params", True)
         llm = GeneralLlm(
             model="anthropic/claude-fable-5-2", api_key=_FAKE_ANT_KEY, reasoning_effort="low", allowed_tries=1
         )
         captured = await invoke_and_capture(monkeypatch, llm)
-        assert "output_config" not in captured["body"]
+        assert captured["body"]["output_config"]["effort"] == "low"
 
     def test_backfill_registers_fable_with_its_own_prices(self, bundled_model_map: None) -> None:
         assert fo.ensure_direct_anthropic_model_map("anthropic/claude-fable-5-2") is True

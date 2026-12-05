@@ -17,7 +17,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from forecasting_tools import GeneralLlm
@@ -119,7 +119,15 @@ async def asknews_rate_gate() -> None:
     await _asknews_rate_gate()
 
 
-def asknews_auth_kwargs() -> dict[str, str] | None:
+class AsknewsAuth(TypedDict, total=False):
+    """The AskNews SDK credential keyword arguments: ``api_key`` alone, or the client pair."""
+
+    api_key: str
+    client_id: str
+    client_secret: str
+
+
+def asknews_auth_kwargs() -> AsknewsAuth | None:
     """AskNews SDK credentials from the environment, or None when AskNews is not configured.
 
     ``ASKNEWS_API_KEY`` (the single key newer accounts receive) wins over the older
@@ -135,11 +143,11 @@ def asknews_auth_kwargs() -> dict[str, str] | None:
     return None
 
 
-def asknews_auth_label(auth: dict[str, str]) -> str:
+def asknews_auth_label(auth: AsknewsAuth) -> str:
     """A log-safe description of ``auth``: never the secret, at most a client-id prefix."""
     if "api_key" in auth:
         return "api_key"
-    return f"client_id={auth['client_id'][:8]}..."  # HARNESS-SCAN-EXEMPT-subsampling: a log-line preview, not a data reduction
+    return f"client_id={auth.get('client_id', '')[:8]}..."  # HARNESS-SCAN-EXEMPT-subsampling: a log-line preview, not a data reduction
 
 
 def get_asknews_semaphore() -> asyncio.Semaphore:

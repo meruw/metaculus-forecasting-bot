@@ -75,6 +75,7 @@ def _cli_main_test_mode(
     forecaster_class: MagicMock | None = None,
     mode: str = "test_questions",
     only_posts: str | None = None,
+    drafts_dir: str | None = None,
 ) -> Iterator[MagicMock]:
     """Run ``cli.main`` with every external dependency stubbed; yields the CreditTelemetry stub.
 
@@ -110,7 +111,11 @@ def _cli_main_test_mode(
     )
 
     argv_backup = sys.argv
-    sys.argv = ["cli", "--mode", mode] + ([] if only_posts is None else ["--only-posts", only_posts])
+    sys.argv = (
+        ["cli", "--mode", mode]
+        + ([] if only_posts is None else ["--only-posts", only_posts])
+        + ([] if drafts_dir is None else ["--drafts-dir", drafts_dir])
+    )
     try:
         with (
             pinned_clock,

@@ -87,10 +87,12 @@ RunMode = Literal[
 
 
 class CliArgs(NamedTuple):
-    """What argv decides: the run mode, and the optional ``--only-posts`` narrowing of it."""
+    """What argv decides: the run mode, the optional ``--only-posts`` narrowing of it, and the
+    optional ``--drafts-dir`` that turns a ``test_questions`` run into an unpublished draft run."""
 
     run_mode: RunMode
     only_posts: frozenset[int] | None
+    drafts_dir: str | None = None
 
 
 def _assert_personal_keys_only() -> None:
@@ -272,12 +274,26 @@ def _parse_cli_args() -> CliArgs:
             "(the one-question smoke run). Tournament-shaped modes only."
         ),
     )
+    parser.add_argument(
+        "--drafts-dir",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Do not publish: save the forecast reports to DIR instead (for a human to review and submit "
+            "by hand). --mode test_questions only, with TEST_QUESTIONS_OVERRIDE naming the questions."
+        ),
+    )
     args = parser.parse_args()
     run_mode: RunMode = args.mode
     only_posts: frozenset[int] | None = args.only_posts
+    drafts_dir: str | None = args.drafts_dir
     if only_posts is not None and run_mode == "test_questions":
         parser.error("--only-posts narrows a tournament's open questions and does not apply to --mode test_questions")
-    return CliArgs(run_mode=run_mode, only_posts=only_posts)
+    # Tournament modes exist to publish from the bot account; a draft run is a human's private aid.
+    if drafts_dir is not None and run_mode != "test_questions":
+        parser.error("--drafts-dir applies only to --mode test_questions")
+    return CliArgs(run_mode=run_mode, only_posts=only_posts, drafts_dir=drafts_dir)
 
 
 async def _forecast_with_callback_drain(start_forecast: Callable[[], Awaitable[list[Any]]]) -> list[Any]:
@@ -320,7 +336,12 @@ def _test_questions_source(template_bot: TemplateForecaster) -> Callable[[], Awa
             "TEST_QUESTIONS_OVERRIDE set: forecasting %d override question(s) instead of the evergreen set",
             len(override_urls),
         )
-    questions = [MetaculusApi.get_question_by_url(url) for url in question_urls]
+    # A group post (e.g. one subquestion per region) unpacks into its subquestions, as tournament
+    # fetches do, so an override list can name group posts; the evergreen set has none.
+    questions: list[Any] = []
+    for url in question_urls:
+        fetched = MetaculusApi.get_question_by_url(url, group_question_mode="unpack_subquestions")
+        questions.extend(fetched if isinstance(fetched, list) else [fetched])
     return lambda: template_bot.forecast_questions(questions, return_exceptions=True)
 
 
@@ -533,7 +554,7 @@ def _run_cli() -> None:
     first, then ``_configure_process`` installs the hardening patches and runs the
     fail-shut and identity checks, and only then is any platform token read.
     """
-    run_mode, only_posts = _parse_cli_args()
+    run_mode, only_posts, drafts_dir = _parse_cli_args()
     _configure_process(run_mode)
 
     # ERROR now, red exit after publishing, every run mode. See docs/operations.md "the exit ladder".
@@ -569,8 +590,9 @@ def _run_cli() -> None:
     template_bot = TemplateForecaster(
         research_reports_per_question=1,
         predictions_per_research_report=1,  # Ignored when 'forecasters' present
-        publish_reports_to_metaculus=True,
-        folder_to_save_reports_to=None,
+        # A draft run never publishes (nothing reaches the bot account) and keeps its reports locally.
+        publish_reports_to_metaculus=drafts_dir is None,
+        folder_to_save_reports_to=drafts_dir,
         skip_previously_forecasted_questions=True,
         aggregation_strategy=AggregationStrategy.CONDITIONAL_STACKING,
         research_sink=research_sink,

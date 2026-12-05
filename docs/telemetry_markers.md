@@ -78,6 +78,7 @@ incidents behind the design.
 | `RUN_STATUS_JSON` | `run_status.py:write_run_status_from_environment` | Exact safe structured status JSON for source, model, and publication evidence. |
 | `RUN_ALERTABLE_SUMMARY` (matches the log line `Run completed ... with N alertable ...`) | `cli.py` | The end-of-run alertable breakdown, emitted on every path. |
 | `ONLY_POSTS` | `cli.py:_tournament_source` | The `--only-posts` smoke filter, one line per run that set it. |
+| `CLOSING_SOON` | `cli.py:_closing_soon_source` | Market Pulse mode, one line per run: the open subquestions inside the forecast window. |
 | `QUESTION_CAP_FORFEIT` | `forecaster.py:forecast_questions` | The `max_questions_per_run` cap. |
 | `QUESTION_ATTEMPT_SKIP` | `attempt_memory.py:drop_exhausted` | Per-question: the attempt memory held a question back, at its cap (a forfeit) or inside the retry gap. |
 | `RAW_NEWS_FORECASTER` | `forecaster.py:_research_for_forecaster` | Per-question, anthropic_direct only: which member read the raw AskNews articles instead of the briefing. |
@@ -1214,6 +1215,14 @@ post ids asked for, the open ones the tournament actually held among them, and h
 questions the filter left out. It is what says which question a one-question paid run spent on.
 `requested` / `matched` are comma-separated post ids (a lone id coerces to int, several stay one
 string) and an empty match is `none`.
+
+### CLOSING_SOON
+
+The Market Pulse window (`cli.py:_closing_soon_source`), one line per `--mode market_pulse` run: the
+tournament slug, `MARKET_PULSE_FORECAST_WINDOW_HOURS`, how many questions the tournament held open,
+how many close inside the window, and their post ids (`none` when empty). The subquestions are
+spot-scored at close, so each is forecast once inside the window; a subquestion that closed without
+ever appearing as eligible was missed.
 
 ### QUESTION_CAP_FORFEIT
 

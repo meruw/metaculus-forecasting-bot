@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 from collections.abc import Awaitable, Callable, Iterable
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple, TypedDict, get_args
 
 import litellm
@@ -18,6 +19,8 @@ from metaculus_bot.constants import (
     MANTIC_API_BASE_URL,
     MANTIC_TOURNAMENT_END_DATE,
     MANTIC_TOURNAMENT_ID,
+    MARKET_PULSE_FORECAST_WINDOW_HOURS,
+    MARKET_PULSE_ID,
     MAX_QUESTIONS_PER_RUN_ENV,
     MAX_QUESTIONS_PER_RUN_UNLIMITED,
     METACULUS_CUP_ID,
@@ -77,7 +80,9 @@ from metaculus_bot.spend_pacing import apply_pacing, decide_for_run, record_run_
 logger = logging.getLogger(__name__)
 
 
-RunMode = Literal["tournament", "minibench", "quarterly_cup", "metaculus_cup", "test_questions", "mantic"]
+RunMode = Literal[
+    "tournament", "minibench", "quarterly_cup", "metaculus_cup", "test_questions", "mantic", "market_pulse"
+]
 
 
 class CliArgs(NamedTuple):
@@ -364,6 +369,46 @@ def _tournament_source(
     return lambda: template_bot.forecast_questions(matched, return_exceptions=True)
 
 
+def _closing_soon_source(
+    template_bot: TemplateForecaster,
+    tournament_id: int | str,
+    only_posts: frozenset[int] | None,
+    *,
+    window_hours: float,
+    now: datetime | None = None,
+) -> Callable[[], Awaitable[list[Any]]]:
+    """Forecast-factory over the open questions that close within ``window_hours`` of ``now``.
+
+    For a spot-scored tournament (Market Pulse), where only the forecast standing at close counts:
+    a subquestion is left alone until its last ``window_hours``, then forecast once (the mode pins
+    ``skip_previously_forecasted_questions``). A question with no close time is never picked, and
+    ``only_posts`` narrows the pick further. The ``CLOSING_SOON`` marker records what was eligible.
+    """
+    current = now or datetime.now(UTC)
+    horizon = current + timedelta(hours=window_hours)
+    open_questions = template_bot.metaculus_client.get_all_open_questions_from_tournament(tournament_id)
+    eligible = [
+        question
+        for question in open_questions
+        if question.close_time is not None
+        and current < _as_utc(question.close_time) <= horizon
+        and (only_posts is None or question.id_of_post in only_posts)
+    ]
+    logger.info(
+        f"CLOSING_SOON: tournament={tournament_id} window_hours={window_hours:g} "
+        f"open={len(open_questions)} eligible={len(eligible)} "
+        f"posts={_post_ids_csv(question.id_of_post for question in eligible)}"
+    )
+    if not eligible:
+        return _forecast_nothing
+    return lambda: template_bot.forecast_questions(eligible, return_exceptions=True)
+
+
+def _as_utc(moment: datetime) -> datetime:
+    """``moment`` as an aware UTC datetime; the API's naive timestamps are UTC."""
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
 def _question_source(
     template_bot: TemplateForecaster, run_mode: RunMode, *, only_posts: frozenset[int] | None
 ) -> Callable[[], Awaitable[list[Any]]]:
@@ -394,6 +439,12 @@ def _question_source(
         # Mantic's platform via the ManticClient main injects; to not risk explosive spend, we won't update preds.
         template_bot.skip_previously_forecasted_questions = True
         return _tournament_source(template_bot, MANTIC_TOURNAMENT_ID, only_posts)
+    if run_mode == "market_pulse":
+        # Spot-scored at each subquestion's close: forecast once, late (see _closing_soon_source).
+        template_bot.skip_previously_forecasted_questions = True
+        return _closing_soon_source(
+            template_bot, MARKET_PULSE_ID, only_posts, window_hours=MARKET_PULSE_FORECAST_WINDOW_HOURS
+        )
     if run_mode == "test_questions":
         # Example questions are a good way to test the bot's performance on a single question
         return _test_questions_source(template_bot)
@@ -432,6 +483,8 @@ def persisted_tournament_id(run_mode: RunMode) -> str:
         return METACULUS_CUP_ID
     if run_mode == "mantic":
         return MANTIC_TOURNAMENT_ID
+    if run_mode == "market_pulse":
+        return MARKET_PULSE_ID
     raise ValueError(f"Invalid run mode: {run_mode}")
 
 

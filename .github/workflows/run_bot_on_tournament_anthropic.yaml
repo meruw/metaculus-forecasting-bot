@@ -185,7 +185,8 @@ jobs:
           uv run --frozen --no-dev python main.py 2>&1 | tee "run_logs/run_${GITHUB_RUN_ID}_$(date -u +%Y%m%dT%H%M%SZ).log"
         # this reads the environment variables from the github repository.
         # Store under Settings --> Secrets and variables --> Actions
-        env:
+        # Anchored so the Market Pulse step below runs with exactly the same configuration.
+        env: &bot_env
           # Unbuffered stdout/stderr so log lines stream in real time and nothing
           # is lost if the run crashes before a buffer flush.
           PYTHONUNBUFFERED: '1'
@@ -257,6 +258,23 @@ jobs:
           OPENAI_AGENTS_DISABLE_TRACING: 'true'
           PERSIST_RESEARCH_ENABLED: 'true'
           RAW_RESEARCH_LOG_ENABLED: 'true'
+      # Metaculus's quarterly Market Pulse Challenge, which pays bot accounts. Off until the
+      # repository variable MARKET_PULSE_ENABLED is 'true'. Its subquestions are spot-scored at
+      # close, so --mode market_pulse forecasts each one once, in its last
+      # MARKET_PULSE_FORECAST_WINDOW_HOURS (constants.py); most firings find nothing and spend
+      # nothing. Same configuration, spend ledger and attempt memory as the step above; its own
+      # status file and log, so the tournament's run summary is unchanged. !cancelled(): a red
+      # tournament step (a degraded but published run) must not skip it, and its own failure still
+      # fails the job.
+      - name: Run bot (Market Pulse)
+        id: run_bot_market_pulse
+        if: ${{ !cancelled() && vars.MARKET_PULSE_ENABLED == 'true' }}
+        shell: bash
+        timeout-minutes: 70
+        run: |
+          mkdir -p run_logs
+          FORECAST_RUN_STATUS_PATH=run_logs/market_pulse_status.json             uv run --frozen --no-dev python main.py --mode market_pulse 2>&1             | tee "run_logs/market_pulse_${GITHUB_RUN_ID}_$(date -u +%Y%m%dT%H%M%SZ).log"
+        env: *bot_env
       # Saved only when the run changed a file (the bot leaves both alone otherwise), so the cache
       # gains one small entry per run that did something, not one per poll.
       - name: Save the bot state

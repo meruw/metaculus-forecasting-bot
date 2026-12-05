@@ -636,6 +636,14 @@ MARKER_SPECS: list[MarkerSpec] = [
         re.compile(r"ONLY_POSTS:\s*requested=(?P<requested>\S+)\s+matched=(?P<matched>\S+)\s+dropped=(?P<dropped>\d+)"),
     ),
     MarkerSpec(
+        "closing_soon",
+        # Why: which spot-scored subquestions a Market Pulse run found inside its window. Receipt: docs/telemetry_markers.md "CLOSING_SOON".
+        re.compile(
+            r"CLOSING_SOON:\s*tournament=(?P<tournament>\S+)\s+window_hours=(?P<window_hours>[\d.]+)"
+            r"\s+open=(?P<open>\d+)\s+eligible=(?P<eligible>\d+)\s+posts=(?P<posts>\S+)"
+        ),
+    ),
+    MarkerSpec(
         "question_cap_forfeit",
         # Why: each row is a paid forecast never made. Receipt: docs/telemetry_markers.md "QUESTION_CAP_FORFEIT".
         re.compile(

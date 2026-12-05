@@ -27,6 +27,14 @@ TOURNAMENT_HARD_STOP_WEEKS: int = 2  # ~2 weeks of wiggle room past close before
 # The undated `metaculus-cup` slug now answers HTTP 400. Receipt: docs/constants.md "METACULUS_CUP_ID".
 METACULUS_CUP_ID: str = "metaculus-cup-fall-2026"
 
+# Metaculus's quarterly Market Pulse Challenge, which pays bot accounts (one entry per person, as a
+# bot or a human). Re-point the slug each quarter (market-pulse-27q1 next, expected January 2027).
+MARKET_PULSE_ID: str = "market-pulse-26q4"
+# Its numeric subquestions open about a week before they close and are scored only on the forecast
+# standing at close (spot scoring), so each one is forecast once, inside this many hours of its close,
+# when the market data the research reads is freshest. The 15-minute cadence gives ~48 chances.
+MARKET_PULSE_FORECAST_WINDOW_HOURS: float = 12.0
+
 # Mantic's Crucible competition, a Metaculus fork. Receipt: docs/constants.md "MANTIC_HOST".
 MANTIC_HOST: str = "competitions.mantic.com"
 MANTIC_SITE_URL: str = f"https://{MANTIC_HOST}"

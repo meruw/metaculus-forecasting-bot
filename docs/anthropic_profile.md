@@ -457,6 +457,25 @@ between runs, so the bot job carries them:
   copies are lost in the same run mid-month, the month's total restarts from that run; the `SPEND_LEDGER` lines in
   the run logs let the operator see it, and the Console's usage page remains the authority.
 
+## Market Pulse pass
+
+Metaculus's quarterly Market Pulse Challenge pays bot accounts (one entry per person, as a bot or a
+human, so the operator's own account must not also enter). The anthropic workflow runs it as a
+second step after the tournament step, `python main.py --mode market_pulse`, off until the
+repository variable `MARKET_PULSE_ENABLED` is `true`.
+
+- **What it forecasts.** The tournament is `MARKET_PULSE_ID` (constants.py; re-point it each
+  quarter, `market-pulse-27q1` next). Its numeric question groups unpack into subquestions that
+  open about a week before they close and are scored only on the forecast standing at close, so
+  the mode forecasts each subquestion once, inside its last `MARKET_PULSE_FORECAST_WINDOW_HOURS`
+  (12), when the market data the research reads is freshest. The 15-minute cadence gives each
+  subquestion dozens of chances; the `CLOSING_SOON` marker logs what each run found.
+- **Same bot.** The step reuses the tournament step's env block (a YAML anchor), so it shares the
+  roster, the spend ledger and the attempt memory; pacing therefore counts both. It writes its own
+  status file and log, and its failure fails the job.
+- **Cost.** At the measured ~$0.49 a question, 26Q4's 65 subquestions would be about $32 a
+  quarter; a late start covers only what is left.
+
 ## Validating it (once there are credentials)
 
 Before spending anything, the free check (no network, no keys):

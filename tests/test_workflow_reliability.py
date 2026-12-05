@@ -440,9 +440,13 @@ class TestPaidUrlContextRungIsArmedInEveryBotWorkflow:
     def _bot_step_env(workflow: dict[str, Any]) -> dict[str, Any]:
         # The one step that invokes main.py, not a flattened merge across steps: a flag set on
         # the checkout or uv-setup step would satisfy a merged assertion while the bot never saw it.
+        # A workflow may run main.py in more than one step (the anthropic one adds a Market Pulse
+        # pass), but every such step must carry the same env, or one mode would run a different bot.
         bot_steps = [step for step in _steps(workflow) if "main.py" in str(step.get("run", ""))]
-        assert len(bot_steps) == 1, f"expected exactly one step invoking main.py, got {len(bot_steps)}"
-        return bot_steps[0].get("env") or {}
+        assert bot_steps, "expected a step invoking main.py"
+        envs = [step.get("env") or {} for step in bot_steps]
+        assert all(env == envs[0] for env in envs), "the steps invoking main.py carry different env blocks"
+        return envs[0]
 
     @pytest.mark.parametrize("rel_path", _OPENROUTER_BOT_WORKFLOWS)
     def test_the_flag_is_on_in_the_bot_step(self, rel_path: str) -> None:
@@ -497,7 +501,19 @@ class TestAnthropicDirectWorkflow:
         env = self.bot_env
         assert env["ROSTER_PROFILE"] == "anthropic_direct"
         assert env["DONATED_OPENROUTER_KEY_ENABLED"] == "false"
-        assert "--mode" not in self.raw  # main.py's default mode is the tournament
+        runs = [
+            str(s.get("run", ""))
+            for s in _steps(_workflow(_ANTHROPIC_DIRECT_WORKFLOW))
+            if "main.py" in str(s.get("run", ""))
+        ]
+        # The tournament step runs main.py's default mode; the only other is the opt-in Market Pulse pass.
+        assert "--mode" not in runs[0]
+        assert all("--mode market_pulse" in run for run in runs[1:])
+
+    def test_the_market_pulse_pass_is_off_unless_the_variable_says_true(self) -> None:
+        step = next(s for s in _steps(_workflow(_ANTHROPIC_DIRECT_WORKFLOW)) if s.get("id") == "run_bot_market_pulse")
+        assert step["if"] == "${{ !cancelled() && vars.MARKET_PULSE_ENABLED == 'true' }}"
+        assert "FORECAST_RUN_STATUS_PATH=run_logs/market_pulse_status.json" in step["run"]
 
     def test_vendor_research_is_off_and_keyless_research_on(self) -> None:
         env = self.bot_env

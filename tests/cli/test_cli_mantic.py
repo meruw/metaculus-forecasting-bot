@@ -154,8 +154,11 @@ class TestOnlyPostsFilter:
     }
 
     def test_every_tournament_shaped_mode_is_covered(self) -> None:
-        """Derived from RunMode, so a new tournament-shaped mode fails here until it is listed."""
-        assert set(self.TOURNAMENT_SLUGS) == set(get_args(RunMode)) - {"test_questions"}
+        """Derived from RunMode, so a new tournament-shaped mode fails here until it is listed.
+
+        ``market_pulse`` always fetches and filters by close time, never through
+        ``forecast_on_tournament``; tests/cli/test_cli_market_pulse.py covers it."""
+        assert set(self.TOURNAMENT_SLUGS) == set(get_args(RunMode)) - {"test_questions", "market_pulse"}
 
     @pytest.mark.parametrize("run_mode", sorted(TOURNAMENT_SLUGS))
     def test_only_the_requested_posts_reach_forecast_questions(

@@ -6,7 +6,6 @@ Follows the same factory-function-returning-ResearchCallable pattern as other pr
 
 import asyncio
 import logging
-import os
 import re
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
@@ -23,14 +22,18 @@ from metaculus_bot.constants import (
     FINANCIAL_VARIANCE_RATIO_LAG,
     FINANCIAL_YFINANCE_LOOKBACK_DAYS,
     FINANCIAL_YFINANCE_RECENT_DAYS,
-    FRED_API_KEY_ENV,
     MAX_FINANCIAL_IDENTIFIERS,
     TS_ANCHOR_HTTP_TIMEOUT,
 )
 from metaculus_bot.fallback_openrouter import build_llm_with_openrouter_fallback
 from metaculus_bot.llm_retry import invoke_with_transient_retry
 from metaculus_bot.research.currency_pegs import peg_disclosure_lines, peg_for_ticker
-from metaculus_bot.research.fred_rendering import UnknownFredSeries, _fetch_fred_data, _fetch_fred_data_ceiling
+from metaculus_bot.research.fred_rendering import (
+    UnknownFredSeries,
+    _fetch_fred_data,
+    _fetch_fred_data_ceiling,
+    fred_api_key,
+)
 from metaculus_bot.research.fx_identifiers import is_fx_identifier
 from metaculus_bot.research.known_api import parse as known_api_parse
 from metaculus_bot.research.noise_flag import noise_flag_line, screen_for_quote_noise
@@ -764,8 +767,8 @@ def _build_financial_fetch_jobs(
             for series_id in fred_series
         )
         return (jobs, {})
-    fred_api_key = os.getenv(FRED_API_KEY_ENV)
-    if fred_api_key:
+    api_key = fred_api_key()
+    if api_key:
         jobs.extend(
             (
                 series_id,
@@ -773,7 +776,7 @@ def _build_financial_fetch_jobs(
                     asyncio.to_thread(
                         _fetch_fred_data,
                         series_id,
-                        fred_api_key,
+                        api_key,
                         is_resolving_source=series_id.upper() in resolving_fred_series,
                     )
                 ),

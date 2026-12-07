@@ -1834,6 +1834,23 @@ class TestBenchmarkingDateCeiling:
         assert detail["counts"]["fx_identifiers_empty"] == 0
 
     @pytest.mark.asyncio
+    async def test_a_padded_key_reaches_the_fetch_stripped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A FRED secret saved with a trailing newline made FRED reject every keyed live fetch."""
+        mock_llm = AsyncMock()
+        mock_llm.invoke.return_value = "FINANCIAL: YES\nTICKERS: NONE\nFRED_SERIES: CPIAUCSL"
+        monkeypatch.setenv("FRED_API_KEY", " fake_key\n")
+        fetch = MagicMock(side_effect=_stub_fred_fetch)
+
+        with (
+            patch("metaculus_bot.research.financial_data.build_llm_with_openrouter_fallback", return_value=mock_llm),
+            patch("metaculus_bot.research.financial_data._fetch_fred_data", fetch),
+        ):
+            result = await financial_data_provider()(_make_q("Will CPI inflation exceed 3%?"))
+
+        assert "### CPIAUCSL" in result
+        assert fetch.call_args.args[1] == "fake_key"
+
+    @pytest.mark.asyncio
     async def test_provider_default_is_live(self) -> None:
         """Default (no is_benchmarking arg) → live path: start-date yfinance fetch with
         no end ceiling, `.info` consulted, and no open_time needed."""

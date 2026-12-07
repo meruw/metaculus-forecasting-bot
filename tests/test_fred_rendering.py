@@ -554,3 +554,21 @@ class TestFredFirstReleaseTable:
                 monkeypatch.undo()
 
         assert seen == {"HOUST": False, "CSUSHPISA": True}
+
+
+class TestFredApiKey:
+    """A secret saved with stray whitespace made FRED reject every keyed call in production."""
+
+    @pytest.mark.parametrize("raw", ["abc123", " abc123", "abc123\n", "\tabc123 \r\n"])
+    def test_surrounding_whitespace_is_removed(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("FRED_API_KEY", raw)
+        assert fred_rendering.fred_api_key() == "abc123"
+
+    @pytest.mark.parametrize("raw", ["", "   ", "\n"])
+    def test_a_blank_key_counts_as_unset(self, raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("FRED_API_KEY", raw)
+        assert fred_rendering.fred_api_key() is None
+
+    def test_an_unset_key_is_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("FRED_API_KEY", raising=False)
+        assert fred_rendering.fred_api_key() is None

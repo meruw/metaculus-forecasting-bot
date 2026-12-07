@@ -63,6 +63,21 @@ class TestFredSeriesKeyed:
         assert result.source_url == "https://fred.stlouisfed.org/series/DGS30"
         assert result.links == ["https://fred.stlouisfed.org/series/DGS30"]
 
+    async def test_a_padded_key_reaches_fred_stripped(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("FRED_API_KEY", " test-key\n")
+        seen: list[str] = []
+
+        def _fake(api_key: str) -> _FakeFred:
+            seen.append(api_key)
+            return _FakeFred(_series({"2026-06-01": 4.20}), title="30Y Treasury")
+
+        monkeypatch.setattr(fred_rendering, "Fred", _fake)
+
+        result = await backends.fred_series(series_id="DGS30")
+
+        assert result.status == "ok"
+        assert seen == ["test-key"]
+
     async def test_unknown_series_is_not_found(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
         self._patch_key(monkeypatch)
         caplog.set_level(logging.WARNING, logger=backends.__name__)

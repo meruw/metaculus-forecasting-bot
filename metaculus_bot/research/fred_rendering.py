@@ -17,6 +17,7 @@ whose displayed range was four index points wide, and the Fed balance sheet into
 """
 
 import logging
+import os
 from datetime import datetime
 from typing import cast
 from xml.etree.ElementTree import Element
@@ -27,7 +28,7 @@ from defusedxml import ElementTree as ET
 from defusedxml.ElementTree import ParseError
 from fredapi import Fred as _Fred
 
-from metaculus_bot.constants import FINANCIAL_FRED_VINTAGE_PRINTS
+from metaculus_bot.constants import FINANCIAL_FRED_VINTAGE_PRINTS, FRED_API_KEY_ENV
 from metaculus_bot.research.number_format import format_decimal_change, format_decimal_value
 from metaculus_bot.research.ts_fetch import (
     FRED_NON_REVISING_SERIES,
@@ -38,6 +39,16 @@ from metaculus_bot.research.ts_fetch import (
 )
 
 logger: logging.Logger = logging.getLogger(__name__)
+
+
+def fred_api_key() -> str | None:
+    """The FRED key from the environment with surrounding whitespace removed, or None when unset or blank.
+
+    A secret pasted with a trailing space or newline makes FRED reject every keyed request
+    ("api_key is not a 32 character alpha-numeric lower-case string"), which silently drops the
+    resolving series from live research.
+    """
+    return (os.getenv(FRED_API_KEY_ENV) or "").strip() or None
 
 
 class Fred(_Fred):

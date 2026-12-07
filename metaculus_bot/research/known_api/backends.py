@@ -343,7 +343,7 @@ async def fred_series(
     table when ``first_release``), and through the keyless ``fredgraph`` CSV otherwise. One series
     per call; the window is capped at :data:`MAX_OBSERVATIONS`.
     """
-    api_key = os.getenv(FRED_API_KEY_ENV)
+    api_key = fred_rendering.fred_api_key()
     source_url = f"https://fred.stlouisfed.org/series/{series_id}" if series_id else ""
 
     def _run() -> KnownApiResult:

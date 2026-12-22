@@ -73,8 +73,16 @@ class _FakeStreamContent:
 
 
 class FakeResponse:
-    def __init__(self, status: int, payload: Any = None, text: str | None = None, raw_content: bytes | None = None):
+    def __init__(
+        self,
+        status: int,
+        payload: Any = None,
+        text: str | None = None,
+        raw_content: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+    ):
         self.status = status
+        self.headers = dict(headers or {})
         self._payload = payload
         # Real aiohttp serves `.text()` and `.content` from ONE body, so an error-page stub must
         # stream its text too: the non-200 log path reads a BOUNDED snippet off `.content`, and a

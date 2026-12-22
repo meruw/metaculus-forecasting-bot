@@ -284,7 +284,7 @@ class TestCatalogueSingleFlight:
         """A 429 mid-pagination is SHARED rather than retried by each waiter.
 
         Re-asking a rate limiter from three more questions is a second violation, not a retry
-        (`_kalshi_fetch_events_page` refuses to retry a 429 for exactly that reason), so the
+        (`_kalshi_fetch_events_page` re-asks a 429 only after a wait Kalshi states), so the
         waiters get what the leader got: the partial catalogue plus its error token. One lost pull
         also bumps the catalogue-failure counter ONCE, which is the honest count of pulls lost —
         the pre-guard behaviour reported the same outage once per rate-limited question.

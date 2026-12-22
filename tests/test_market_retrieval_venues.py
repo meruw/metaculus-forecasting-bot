@@ -129,7 +129,7 @@ class TestKalshiEventProjection:
 
     def test_the_default_pull_bounds_match_the_catalogue_budget(self) -> None:
         assert KALSHI_CATALOGUE_WALL_TIMEOUT == 90.0
-        assert KALSHI_PAGE_SLEEP_S == 0.1
+        assert KALSHI_PAGE_SLEEP_S == 0.25
         assert KALSHI_PREFETCH_EVENT_LIMIT == 30_000
         assert KALSHI_PREFETCH_MAX_PAGES == 150
 
@@ -262,8 +262,8 @@ class TestKalshiEventProjection:
         assert (pull.events, pull.token, pull.complete) == ([], "", True)
 
     @pytest.mark.asyncio
-    async def test_a_rate_limited_page_stops_pagination_without_retrying(self) -> None:
-        """Re-asking a rate limiter 0.5s later is a second violation, not a retry, so a 429
+    async def test_a_rate_limited_page_naming_no_wait_stops_pagination_without_retrying(self) -> None:
+        """Re-asking a rate limiter 0.5s later is a second violation, not a retry, so a bare 429
         stops the pull dead and refuses to cache — otherwise a throttled exchange gets pinned
         as a short catalogue for the 6h TTL."""
         session = FakeSession(
@@ -276,6 +276,53 @@ class TestKalshiEventProjection:
         assert pull.complete is False
         assert pull.tally.failed == 1
         assert session._call_counts[venues.KALSHI_EVENTS_URL] == 1, "a 429 must not be re-issued"
+
+    @pytest.mark.asyncio
+    async def test_a_rate_limited_page_resumes_after_the_wait_kalshi_states(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Four pulls on 2026-12-21 and 12-22 each lost 72 to 90% of the catalogue to one 429 that
+        carried its own remedy: the seconds until the budget refills. The same page is asked
+        for again after that wait, so the pull ends complete, cacheable and undegraded."""
+        waits: list[float] = []
+
+        async def _sleep(seconds: float) -> None:
+            waits.append(seconds)
+
+        monkeypatch.setattr(venues.kalshi.asyncio, "sleep", _sleep)
+        cursors: list[str | None] = []
+
+        def _page(ticker: str, cursor: str) -> Any:
+            def _respond(params: dict[str, Any]) -> FakeResponse:
+                cursors.append(params.get("cursor"))
+                return FakeResponse(200, payload={"events": [{"event_ticker": ticker}], "cursor": cursor})
+
+            return _respond
+
+        limited = FakeResponse(429, text="too many requests", headers={"x-ratelimit-reset": "2.52"})
+        session = FakeSession({venues.KALSHI_EVENTS_URL: [_page("A", "next"), limited, _page("B", "")]})
+
+        pull = await venues.kalshi_prefetch_events(session)
+
+        assert [event["event_ticker"] for event in pull.events] == ["A", "B"]
+        assert (pull.token, pull.complete, pull.tally.failed) == ("", True, 0)
+        assert waits == [KALSHI_PAGE_SLEEP_S, 2.52]
+        assert cursors == [None, "next"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reset", "requests"),
+        [("3600", 1), ("0", 1), ("-1", 1), ("soon", 1), ("0.001", 2)],
+        ids=["past_the_wall", "zero", "negative", "unreadable", "still_limited"],
+    )
+    async def test_a_rate_limit_that_cannot_be_waited_out_still_ends_the_pull(self, reset: str, requests: int) -> None:
+        limited = FakeResponse(429, text="too many requests", headers={"x-ratelimit-reset": reset})
+        session = FakeSession({venues.KALSHI_EVENTS_URL: limited})
+
+        pull = await venues.kalshi_prefetch_events(session)
+
+        assert (pull.token, pull.complete) == ("error(http_429)", False)
+        assert session._call_counts[venues.KALSHI_EVENTS_URL] == requests
 
     @pytest.mark.asyncio
     async def test_a_page_over_the_byte_ceiling_is_dropped_and_not_retried(

@@ -69,9 +69,11 @@ KALSHI_EVENTS_URL = "https://api.elections.kalshi.com/trade-api/v2/events"
 # refuses to cache rather than silently truncating.
 KALSHI_PAGE_MAX_BYTES = 64 * 1024 * 1024
 KALSHI_PAGE_MAX_ATTEMPTS = 2
+# On a 429, the seconds until the budget is full again (a page costs 100 of 600). Sent on 429s only.
+_KALSHI_RATE_LIMIT_RESET_HEADER = "x-ratelimit-reset"
 _KALSHI_READ_CHUNK_BYTES = 65536
-# Mirrors the default retryable set (403 is Kalshi's rate-limit shape); >= 500 also retries.
-_KALSHI_RETRYABLE_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
+# The default retryable set without 429, which `_retry_wait_s` answers first; >= 500 also retries.
+_KALSHI_RETRYABLE_STATUSES = frozenset({403, 500, 502, 503, 504})
 # ijson structural events, i.e. the ones carrying no scalar `value` to keep.
 _IJSON_CONTAINER_EVENTS = frozenset({"start_map", "map_key", "end_map", "start_array", "end_array"})
 
@@ -318,17 +320,28 @@ async def _stream_projected_page(resp: Any, projection: _PageProjection) -> tupl
     return "", total
 
 
+def _retry_wait_s(resp: Any) -> float | None:
+    """How long to wait before re-asking for a page that came back non-200, or None not to."""
+    if resp.status == 429:
+        reset_s = safe_float(resp.headers.get(_KALSHI_RATE_LIMIT_RESET_HEADER))
+        return reset_s if reset_s is not None and reset_s > 0 else None
+    if resp.status in _KALSHI_RETRYABLE_STATUSES or resp.status >= 500:
+        return HTTP_RETRY_BACKOFF_SECS
+    return None
+
+
 async def _kalshi_fetch_events_page(
     session: Any, params: dict[str, str], *, timeout_s: float
-) -> tuple[list[dict[str, Any]] | None, str | None, str, bool]:
-    """One streamed ``/events`` page. Returns ``(events, cursor, reason, retryable)``.
+) -> tuple[list[dict[str, Any]] | None, str | None, str, float | None]:
+    """One streamed ``/events`` page. Returns ``(events, cursor, reason, retry_after_s)``.
 
-    ``retryable`` is True for transport failures, transient statuses, and a missing
-    ``events`` array (the "temporarily unavailable" 200 is a transient upstream state and
-    such a body is tiny). It is False for the size ceiling and for malformed JSON, where a
-    second identical request only burns budget — and for a 429: re-asking a rate limiter
-    0.5s later is not a retry, it is a second violation, so the pull stops early and refuses
-    to cache.
+    ``retry_after_s`` is how long to wait before asking again, or None when asking again is
+    wrong. Transport failures, transient statuses, and a missing ``events`` array (the
+    "temporarily unavailable" 200 is a transient upstream state and such a body is tiny) take
+    the shared backoff. The size ceiling and malformed JSON are None, because a second identical
+    request only burns budget. A 429 waits exactly as long as Kalshi says its budget needs to
+    refill; one that names no wait is None, since re-asking a rate limiter 0.5s later is not a
+    retry, it is a second violation, so the pull stops early and refuses to cache.
     """
     projection = _PageProjection()
 
@@ -339,22 +352,21 @@ async def _kalshi_fetch_events_page(
             if resp.status != 200:
                 snippet = await read_body_snippet(resp)
                 logger.warning(f"Kalshi events HTTP {resp.status}: {snippet}")
-                retryable = resp.status != 429 and (resp.status in _KALSHI_RETRYABLE_STATUSES or resp.status >= 500)
-                return None, None, f"error(http_{resp.status})", retryable
+                return None, None, f"error(http_{resp.status})", _retry_wait_s(resp)
             reason, total = await _stream_projected_page(resp, projection)
             if reason:
-                return None, None, reason, False
+                return None, None, reason, None
     except (TimeoutError, aiohttp.ClientError) as exc:
         logger.warning(f"Kalshi events transient error: {type(exc).__name__}: {exc}")
-        return None, None, f"error({type(exc).__name__})", True
+        return None, None, f"error({type(exc).__name__})", HTTP_RETRY_BACKOFF_SECS
 
     if not projection.saw_events_array:
         logger.warning(
             f"Kalshi events payload carried no top-level 'events' array ({total} bytes); "
             f"treating as a lost catalogue, not an empty one"
         )
-        return None, None, "error(no_events_array)", True
-    return projection.kept, projection.cursor, "", False
+        return None, None, "error(no_events_array)", HTTP_RETRY_BACKOFF_SECS
+    return projection.kept, projection.cursor, "", None
 
 
 async def _kalshi_fetch_page_with_retries(
@@ -364,7 +376,7 @@ async def _kalshi_fetch_page_with_retries(
 
     ``events is None`` means the page was lost and ``reason`` is the token to report; the caller
     stops paginating on that. Every attempt's timeout is whatever the wall has LEFT, so retries
-    can never overrun it, and a retry whose backoff alone would not fit gives up rather than
+    can never overrun it, and a retry whose wait alone would not fit gives up rather than
     sleeping into the wall.
     """
     events: list[dict[str, Any]] | None = None
@@ -373,21 +385,20 @@ async def _kalshi_fetch_page_with_retries(
         attempt_budget = deadline - time.monotonic()
         if attempt_budget <= 0.0:
             return None, None, "error(wall_timeout)"
-        events, cursor_value, reason, retryable = await _kalshi_fetch_events_page(
+        events, cursor_value, reason, retry_after_s = await _kalshi_fetch_events_page(
             session, page_params, timeout_s=attempt_budget
         )
         if events is not None:
             return events, cursor_value, reason
-        if not retryable or attempt + 1 >= KALSHI_PAGE_MAX_ATTEMPTS:
+        if retry_after_s is None or attempt + 1 >= KALSHI_PAGE_MAX_ATTEMPTS:
             break
-        if deadline - time.monotonic() <= HTTP_RETRY_BACKOFF_SECS:
+        if deadline - time.monotonic() <= retry_after_s:
             logger.warning(f"Kalshi events {reason}: retry budget exhausted; giving up")
             break
         logger.warning(
-            f"Kalshi events {reason}; retry {attempt + 2}/{KALSHI_PAGE_MAX_ATTEMPTS} "
-            f"after {HTTP_RETRY_BACKOFF_SECS:.2f}s"
+            f"Kalshi events {reason}; retry {attempt + 2}/{KALSHI_PAGE_MAX_ATTEMPTS} after {retry_after_s:.2f}s"
         )
-        await asyncio.sleep(HTTP_RETRY_BACKOFF_SECS)
+        await asyncio.sleep(retry_after_s)
     return None, None, reason
 
 
@@ -406,8 +417,8 @@ async def kalshi_prefetch_events(
     runaway guard; the wall is wall-clock over the whole pull, retries included, so
     pagination can never overrun the snapshot's own timeout.
 
-    A 429 stops pagination and reports the pull incomplete, so a rate-limited exchange can
-    never be cached as a short catalogue for the TTL. The events accumulated up to a failure
+    A 429 that outlasts the wait Kalshi states stops pagination and reports the pull incomplete,
+    so a rate-limited exchange can never be cached as a short catalogue for the TTL. The events accumulated up to a failure
     are still returned, so the question that paid for the partial pull keeps it — but
     ``complete=False`` tells the caller not to pin that partial list for 6h. Caching a
     truncated (often empty) list is how one transient blip on the first question starved every

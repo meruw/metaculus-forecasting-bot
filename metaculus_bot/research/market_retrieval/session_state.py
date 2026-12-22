@@ -177,8 +177,8 @@ async def _shared_catalogue_pull[T](
 
     A pull that FAILED at the venue is a result like any other and IS shared: that is the point,
     since the failure the guard exists for is a rate limiter, and three more questions re-asking
-    it is a second violation rather than a retry (``kalshi._kalshi_fetch_events_page`` refuses to
-    retry a 429 for the same reason). The waiters get exactly what the leader got — for Kalshi the
+    it is a second violation rather than a retry (``kalshi._kalshi_fetch_events_page`` re-asks a
+    429 only after the wait Kalshi itself states, for the same reason). The waiters get exactly what the leader got — for Kalshi the
     partial catalogue plus its error token, which is already what the pull hands the question that
     paid for it. Only a leader that produced NO result — its own caller's deadline cancelled it,
     or the pull raised — resolves its waiters to None, which sends each of them back through here:

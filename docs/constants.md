@@ -1714,16 +1714,24 @@ events) cover about six months of that growth, and a pull that reaches either bo
 reports itself truncated, so running out shows up as an alert rather than a silently short universe. The 90 s
 wall fits 150 pages at the old 0.53 s per page, and comfortably at the measured rate under the current sleep.
 
-`KALSHI_PAGE_SLEEP_S` at 0.1 is measured, on the value itself. Four full cold pulls through the real
+`KALSHI_PAGE_SLEEP_S` is 0.25, raised from 0.1 on 2026-12-22. Kalshi began enforcing a budget around 2026-12-21:
+a 429 now carries `x-ratelimit-limit: 600`, `x-ratelimit-cost: 100` for one catalogue page, and `x-ratelimit-reset`,
+the seconds until the budget is full. Of five production runs that pulled the catalogue from 12-21 to 12-22 UTC,
+three were cut off at 1,600 to 4,600 of about 16,200 events, as was one local run at 2,000. Probed that day with free
+unauthenticated GETs from a residential IP: a pull at 0.1 s took one 429 on page 68 of 80, one at 0.25 s completed
+80 pages in 33 s with none, and one with no sleep took five, each of which cleared after the stated reset. The
+probe did not cover a shared Actions runner, so the pull also waits out the reset Kalshi states and asks for the
+same page once more, inside the same wall. A 429 that names no reset, or a second one in a row, still ends it.
+
+The earlier value of 0.1 was measured too. Four full cold pulls through the real
 `kalshi_prefetch_events` on 2026-10-21 (free unauthenticated GETs, 60 s apart, with the 90 s wall and the new
 bounds, via `scratch/market_port_2026-08-04/kalshi_page_sleep_probe.py`; receipt
 `qa_artifacts/kalshi_page_sleep_probe_2026-10-21_sleep0.1_wall90.json`) all completed: 14,929 to 14,940 events
 over 75 pages, zero 429s, wall 22.68 to 29.02 s. The August history is why the sleep exists at all: at zero sleep 2
 of 4 pulls took an HTTP 429 and lost 8 to 18% of the catalogue, while six pulls at 0.25 s were clean. Kalshi
 documents 20 reads a second for an authenticated basic account and states no unauthenticated limit, and 0.1 s
-paces the pull at roughly 3 requests a second. A 429 is deliberately non-retryable for this venue: the pull stops,
-reports incomplete and bumps both degradation counters, so a 429 returning is the signal to raise the sleep again,
-with the wall as the other lever. The probe was run from a residential IP, not a shared Actions runner, which is
+paces the pull at roughly 3 requests a second. A 429 that ends the pull reports it incomplete and bumps both
+degradation counters, so one returning is the signal to raise the sleep again, with the wall as the other lever. The probe was run from a residential IP, not a shared Actions runner, which is
 the one condition it did not cover.
 
 A note for re-probing: in August, back-to-back pulls 60 s apart got monotonically slower while 120 s gaps stayed

@@ -867,7 +867,7 @@ MARKET_RANKER_BACKOFFS: tuple[float, ...] = ()
 
 # The open-events catalogue grew by about 70 events/day. Capacity and wall receipt: docs/constants.md.
 KALSHI_CATALOGUE_WALL_TIMEOUT: float = 90.0
-KALSHI_PAGE_SLEEP_S: float = 0.1
+KALSHI_PAGE_SLEEP_S: float = 0.25
 KALSHI_PREFETCH_EVENT_LIMIT: int = 30_000
 KALSHI_PREFETCH_MAX_PAGES: int = 150
 

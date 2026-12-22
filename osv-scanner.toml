@@ -24,7 +24,15 @@
 # The concurrently-disclosed aiohttp advisories were NOT waived — aiohttp went 3.14.1 ->
 # 3.14.3, which fixes all three outright.
 #
-# The scan stays LIVE for any NEW CVE not listed here — only these five enumerated,
+# 2026-12-22: four orjson advisories (disclosed 2026-12-08 and 12-10) and one pillow advisory
+# (2026-12-22) waived below. No release of either package fixes them: orjson 3.13.0 and pillow
+# 13.0.0 are the latest on PyPI and both are affected. Each carries `ignoreUntil`, so the audit
+# fails again on 2027-02-01 unless a fixed version has been locked or the waiver renewed.
+# orjson reaches this bot two ways, neither of them an arbitrary web host: asknews serializes our
+# own request parameters and parses AskNews responses with it, and curl_cffi parses Yahoo Finance
+# JSON with it for yfinance. The impersonated page fetch never calls curl_cffi's `.json()`.
+#
+# The scan stays LIVE for any NEW CVE not listed here — only these ten enumerated,
 # accepted advisories are suppressed. Re-evaluate this list at the next forecasting-tools
 # or asknews bump (re-run `make audit` and prune resolved IDs).
 #
@@ -48,3 +56,23 @@ reason = "cryptography 46.0.6 PKCS#7 EnvelopedData decryption leaks a Bleichenba
 [[IgnoredVulns]]
 id = "GHSA-m2h6-j472-rp4c"
 reason = "cryptography 46.0.6 verifier accepts a wildcard DNS SAN that escapes an intermediate CA's permittedSubtrees name constraint (CVE-2026-69248, CVSS 6.9); fix 49.0.0 unreachable while asknews 0.13.54 caps cryptography <46.0.7. Not reached: we build and verify no X.509 chains."
+[[IgnoredVulns]]
+id = "GHSA-x24x-6cph-g679"
+ignoreUntil = 2027-02-01
+reason = "orjson 3.12.0 dumps() can write past the output buffer when closing nested arrays (PYSEC-2026-4406, CVSS 9.8); no fixed release. dumps() only sees our own AskNews request parameters."
+[[IgnoredVulns]]
+id = "GHSA-gxwc-9pfr-x84p"
+ignoreUntil = 2027-02-01
+reason = "orjson 3.12.0 heap buffer overflow in dumps() on strings followed by numbers (PYSEC-2026-4404, CVSS 8.4); no fixed release. dumps() only sees our own AskNews request parameters."
+[[IgnoredVulns]]
+id = "GHSA-8w9h-qcf8-jg86"
+ignoreUntil = 2027-02-01
+reason = "orjson 3.12.0 loads() can substitute one object key for another after a hash collision (PYSEC-2026-4403, CVSS 8.2); no fixed release. loads() only sees AskNews and Yahoo Finance responses."
+[[IgnoredVulns]]
+id = "GHSA-xx49-6mph-j9xm"
+ignoreUntil = 2027-02-01
+reason = "orjson 3.12.0 use-after-free in loads() when decoding a released memoryview (PYSEC-2026-4405, CVSS 6.8); no fixed release. loads() only sees AskNews and Yahoo Finance responses."
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-02-01
+reason = "pillow 13.0.0 ImageMath integer division and modulo can trigger a hardware exception (CVSS 5.7); no fixed release. Not reached: nothing here imports ImageMath."

@@ -3,7 +3,9 @@ name = "metaculus-bot"
 version = "0.1.0"
 description = "Multi-LLM ensemble forecasting bot for Metaculus."
 readme = "README.md"
-requires-python = ">=3.12"
+# Capped below 3.14: forecasting-tools applies nest_asyncio, which breaks asyncio.timeout there,
+# so every model and research call fails with "Timeout should be used inside a task".
+requires-python = ">=3.12,<3.14"
 authors = [{ name = "No-Stream" }]
 dependencies = [
     "requests>=2.32.3",

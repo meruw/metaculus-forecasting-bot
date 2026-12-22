@@ -74,7 +74,7 @@ Metaculus platform with the same API, by swapping in a different platform client
 
 ## Running it
 
-You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/).
+You need Python 3.12 or 3.13 (3.14 breaks a dependency, see `pyproject.toml`) and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/No-Stream/nostreambot-metaculus-bot.git

@@ -51,7 +51,7 @@ the paid rung off before probing.
 
 ## Repo overrides
 
-**Python 3.12+**; package manager **uv** (`uv.lock`; `uv sync --dev` installs editable so no `PYTHONPATH=.`; add deps
+**Python 3.12 or 3.13** (3.14 breaks `nest_asyncio`); package manager **uv** (`uv.lock`; `uv sync --dev` installs editable so no `PYTHONPATH=.`; add deps
 with `uv add` / `uv add --dev` and commit `pyproject.toml` + `uv.lock`; **never `pip` or `poetry`**, both blocked;
 `exclude-newer = "1 week"`). Build backend `uv_build`, flat layout (`module-root = ""`). Formatter **Ruff** at
 120 chars. **basedpyright** in standard mode must stay at 0 errors, `ty` secondary and advisory. **pytest +

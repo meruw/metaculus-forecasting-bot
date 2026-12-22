@@ -11,7 +11,7 @@ points at code by file and symbol name, so `rg <symbol>` takes you there.
 
 ## Setup
 
-Prerequisites: Python 3.12+ and [uv](https://docs.astral.sh/uv/). The project
+Prerequisites: Python 3.12 or 3.13 (3.14 breaks a dependency, see `pyproject.toml`) and [uv](https://docs.astral.sh/uv/). The project
 uses uv for everything. There is no poetry, conda, or pip in this repo.
 
 ```bash

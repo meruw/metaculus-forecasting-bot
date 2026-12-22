@@ -1986,6 +1986,7 @@ observed driver fetches:
 | `kalshi.com/markets/{ticker}`, `/markets/{series}/{slug}/{ticker}`, `/api/v#/markets/{ticker}` | `market_snapshot("kalshi", ticker)` |
 | `www.sec.gov/Archives/edgar/data/...` | EDGAR `filing_document` |
 | `www.sec.gov/cgi-bin/browse-edgar?CIK=...` | EDGAR `company_submissions` |
+| `www.cdc.gov/nhsn/psc/hospital-respiratory-dashboard.html`, and the human page of dataset `ua7e-t2fy` on `data.cdc.gov` | `nhsn.hospital_admissions(query)` |
 
 Yahoo help pages, Yahoo/other news articles, the Kalshi contract-terms PDF on S3, and the FRED
 release calendar are not translatable and stay on the page ladder.
@@ -2011,6 +2012,16 @@ failure is `error` naming the exception class.
 - `edgar` reads a translated EDGAR URL, and declines (returns `None`, so the ladder falls through
   to the page fetch) when `SEC_EDGAR_CONTACT_EMAIL` is unset; a company page renders its filings
   table and an Archives document its extracted text.
+- `nhsn.hospital_admissions` (`known_api/nhsn.py`) reads the weekly all-ages admission rates behind the
+  CDC hospital-respiratory dashboard, whose page answers 200 with instructions and no figures, so it
+  recorded `ok` while the forecasters saw no data. One URL serves every disease and jurisdiction, so
+  this is the one backend that reads the question's text (`build_known_api_fetcher(query=...)`): it
+  picks influenza, COVID-19 or RSV (all three when none is named) for the United States plus each
+  named state or HHS region, at most six series. Each renders the season high and its week, the newest
+  six weeks with the share of hospitals reporting, the highs of four earlier seasons, and the weekly
+  path from October. Measured on 2026-12-21: news reports still carried a first-published national
+  high of 6.7 per 100,000 when the dataset had been revised to 7.03 three days before. Only place codes
+  and column names are sent, never the question's text. A failed read falls through to the page.
 
 **The bounds** (`known_api/backends.py` constants): one series or ticker per call; a windowed read
 capped at 400 observations, newest kept, with a line saying so, and a 30-observation default;

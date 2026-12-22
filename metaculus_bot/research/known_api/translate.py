@@ -21,6 +21,11 @@ _MAX_FRED_IDS = 2
 _FRED_HOSTS = frozenset({parse._FRED_HOST, parse._ALFRED_HOST, parse._FRED_API_HOST})
 _ALFRED_HOST = parse._ALFRED_HOST
 _EDGAR_HOSTS = frozenset({"www.sec.gov", "data.sec.gov", "efts.sec.gov"})
+_CDC_HOSTS = frozenset({"www.cdc.gov", "cdc.gov"})
+_CDC_DATA_HOST = "data.cdc.gov"
+_NHSN_DASHBOARD_PATH = "/nhsn/psc/hospital-respiratory-dashboard.html"
+# Weekly Hospital Respiratory Data (HRD) Metrics by Jurisdiction, the final Friday release.
+NHSN_DATASET_ID = "ua7e-t2fy"
 
 EdgarKind = Literal["filing_document", "company_submissions"]
 
@@ -29,12 +34,12 @@ EdgarKind = Literal["filing_document", "company_submissions"]
 class KnownApiCall:
     """A resolved known-API call: which host, which identifier, and any window or venue with it.
 
-    One of ``kind``'s four families is populated at a time. ``canonical_url`` is the human page
+    One of ``kind``'s families is populated at a time (``nhsn`` needs no identifier). ``canonical_url`` is the human page
     for the identifier, surfaced so provenance can cite the series/market rather than the raw
     data endpoint.
     """
 
-    kind: Literal["fred", "yahoo", "kalshi", "edgar"]
+    kind: Literal["fred", "yahoo", "kalshi", "edgar", "nhsn"]
     canonical_url: str = ""
     fred_series_ids: tuple[str, ...] = ()
     fred_first_release: bool = False
@@ -129,6 +134,21 @@ def _translate_edgar(url: str) -> KnownApiCall | None:
     return None
 
 
+def _translate_nhsn(url: str) -> KnownApiCall | None:
+    """The NHSN respiratory dashboard, or the human page of the dataset behind it.
+
+    A ``/resource/`` or ``/api/`` dataset URL carries its own query and answers as JSON, so it stays
+    on the ladder.
+    """
+    path = urlparse(url).path.rstrip("/")
+    if _host(url) in _CDC_HOSTS:
+        owned = path == _NHSN_DASHBOARD_PATH
+    else:
+        segments = path.split("/")
+        owned = NHSN_DATASET_ID in segments and segments[1] not in ("resource", "api")
+    return KnownApiCall(kind="nhsn", canonical_url=url) if owned else None
+
+
 def _first(query: dict[str, list[str]], key: str) -> str | None:
     values = query.get(key)
     return values[0] if values else None
@@ -145,4 +165,6 @@ def translate(url: str) -> KnownApiCall | None:
         return _translate_kalshi(url)
     if host in _EDGAR_HOSTS:
         return _translate_edgar(url)
+    if host in _CDC_HOSTS or host == _CDC_DATA_HOST:
+        return _translate_nhsn(url)
     return None

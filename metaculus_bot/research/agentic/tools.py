@@ -1346,6 +1346,7 @@ def build_gap_fill_tools(question_topic: str, *, ctx: LadderContext | None = Non
             known_api=wiring.build_known_api_fetcher(
                 session=known_api_session,
                 kalshi_detail_budget=known_api_budget,
+                query=question_topic,
             ),
         )
     return tools + known_api_tools.build_known_api_tools(

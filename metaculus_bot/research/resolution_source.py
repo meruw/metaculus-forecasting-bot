@@ -166,10 +166,10 @@ async def fetch_resolution_sources(
     """Fetch each URL under per-netloc Semaphore(1) politeness, then hop to
     the live datasets of any Datawrapper charts the fetched pages embed.
 
-    ``query`` is the question's title plus resolution criteria. It never touches the
-    network; its one job is ranking which passages of a cited PDF a forecaster sees.
-    Empty is legitimate (a caller with no question text in hand) and simply means a
-    document renders its header and outline with no passages. ``fast_path`` is the
+    ``query`` is the question's title plus resolution criteria. It ranks which passages of a
+    cited PDF a forecaster sees, and picks which series a many-series known API renders; its
+    text is never sent. Empty is legitimate (a caller with no question text in hand) and simply
+    means a document renders its header and outline with no passages. ``fast_path`` is the
     question's time-budget thin-window mode; it rides every URL's :class:`LadderContext`
     and makes the two expensive rungs decline (see there).
     ``fetch_policy`` optionally replaces the production policy for focused diagnostics; the
@@ -224,6 +224,7 @@ async def fetch_resolution_sources(
                 known_api=wiring.build_known_api_fetcher(
                     session=session,
                     kalshi_detail_budget=backends.KalshiGetBudget(),
+                    query=query,
                 ),
             )
             page_tasks = [

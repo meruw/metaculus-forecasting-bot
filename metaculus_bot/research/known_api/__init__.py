@@ -1,4 +1,4 @@
-"""The known-API registry: FRED, Yahoo Finance, Kalshi and SEC EDGAR URLs as deterministic API calls.
+"""The known-API registry: FRED, Yahoo Finance, Kalshi, SEC EDGAR and CDC NHSN URLs as API calls.
 
 A URL whose host this package recognises is answered by that host's public API -- no LLM, no
 paid key, the same client code the research providers already use -- rather than fetched as a

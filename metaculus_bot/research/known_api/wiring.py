@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from metaculus_bot.research.known_api import backends
+from metaculus_bot.research.known_api import backends, nhsn
 from metaculus_bot.research.known_api.result import KnownApiResult
 from metaculus_bot.research.known_api.translate import KnownApiCall, translate
 from metaculus_bot.research.resolution_fetch_result import FetchResult
@@ -57,6 +57,7 @@ async def _dispatch(
     kalshi_catalogue: list[dict[str, Any]] | None,
     predictit_markets: list[dict[str, Any]] | None,
     kalshi_detail_budget: backends.KalshiGetBudget,
+    query: str,
 ) -> KnownApiResult | None:
     if call.kind == "fred":
         return await _fred_fanout(call)
@@ -81,6 +82,8 @@ async def _dispatch(
         )
     if call.kind == "edgar":
         return await backends.edgar(call)
+    if call.kind == "nhsn":
+        return await nhsn.hospital_admissions(session, query=query)
     raise AssertionError(f"Unhandled known-API call kind: {call.kind}")
 
 
@@ -90,8 +93,12 @@ def build_known_api_fetcher(
     kalshi_catalogue: list[dict[str, Any]] | None = None,
     predictit_markets: list[dict[str, Any]] | None = None,
     kalshi_detail_budget: backends.KalshiGetBudget | None = None,
+    query: str = "",
 ) -> Callable[[str], Awaitable[FetchResult | None]]:
-    """Build one URL-only rung callback with its question's market resources bound.
+    """Build one URL-only rung callback with its question's market resources and text bound.
+
+    ``query`` is the question's text. Only a source that serves many series behind one URL reads it,
+    to pick the ones the question asks about.
 
     The callback returns ``None`` for unsupported URLs and non-success backend results, allowing the
     normal page ladder to continue. The caller's ``fetch_url`` entry point supplies the current
@@ -109,6 +116,7 @@ def build_known_api_fetcher(
             kalshi_catalogue=kalshi_catalogue,
             predictit_markets=predictit_markets,
             kalshi_detail_budget=budget,
+            query=query,
         )
         if result is None or result.status != "ok":
             return None

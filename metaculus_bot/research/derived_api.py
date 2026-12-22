@@ -20,6 +20,7 @@ evidence and a forecaster has to be able to check that the feed covers the quant
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -31,6 +32,14 @@ from metaculus_bot.research.rendered_fetch import HarvestedJson
 # fetch caches are: this is process-global state that outlives one question, so a whole run's
 # hosts would otherwise accumulate.
 DERIVED_ENDPOINT_MAX_HOSTS = 50
+
+# JSON the CDC template loads for itself: the satisfaction-survey config, the navigation tree, and the
+# settings of a page-list widget (the pages it lists are not in it).
+# On a dashboard whose figures come from another host these are the only same-host bodies, so the
+# survey config was served as the page's data feed, then reused for every other page on the host.
+_SITE_FURNITURE_PATH_RE = re.compile(
+    r"\A/(?:JScript/surveys/|config/navs/|.*/modules/[^/]*collection\.json\Z)", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,10 +88,12 @@ def largest_json(responses: Sequence[HarvestedJson]) -> HarvestedJson | None:
     Size is the only signal available without parsing what a given dashboard's schema means: a
     page fetches its config, its feature flags and its data, and the data is the big one. Ties
     resolve to the FIRST, which is document order, so the pick is deterministic across runs.
+    Known site furniture never competes, so a page that loaded nothing else has no feed.
     """
-    if not responses:
+    feeds = [harvested for harvested in responses if not _SITE_FURNITURE_PATH_RE.match(urlparse(harvested.url).path)]
+    if not feeds:
         return None
-    return max(responses, key=lambda harvested: len(harvested.body))
+    return max(feeds, key=lambda harvested: len(harvested.body))
 
 
 def derived_api_lead(endpoint: DerivedEndpoint, page_url: str) -> str:

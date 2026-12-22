@@ -90,6 +90,9 @@ _CONSENT_CONTAINER_RE = re.compile(
     r"privacy[-_\s]?(?:choices|consent|preferences)|cmp[-_\s]?(?:container|wrapper|banner))",
     re.IGNORECASE,
 )
+# The CDC satisfaction-survey dialog a rendered page carries: four full sentences, so on a page of links
+# it out-scored the page and published as the source's text.
+_SURVEY_WIDGET_RE = re.compile(r"redcap-survey-(?:root|modal)", re.IGNORECASE)
 
 
 def _extract_main_text(body: bytes | str, url: str, *, favor_precision: bool = False) -> str | None:
@@ -119,9 +122,9 @@ def _extract_main_text(body: bytes | str, url: str, *, favor_precision: bool = F
 
 
 def _strip_consent_widgets(html_text: str) -> str | None:
-    """Remove named consent-manager subtrees, leaving authored page content intact.
+    """Remove named consent-manager and site-survey subtrees, leaving authored page content intact.
 
-    ``None`` means no identified consent DOM was present, allowing the caller to retain its
+    ``None`` means no identified widget was present, allowing the caller to retain its
     original bytes and charset detection. Broad cookie language is never a removal signal:
     real pages about cookies commonly discuss the same terms.
     """
@@ -144,7 +147,11 @@ def _strip_consent_widgets(html_text: str) -> str | None:
             element.get(attribute) or ""
             for attribute in ("id", "class", "data-cky-tag", "data-testid", "role", "aria-label")
         )
-        if _CONSENT_VENDOR_RE.search(identifiers) or _CONSENT_CONTAINER_RE.search(identifiers):
+        if (
+            _CONSENT_VENDOR_RE.search(identifiers)
+            or _CONSENT_CONTAINER_RE.search(identifiers)
+            or _SURVEY_WIDGET_RE.search(identifiers)
+        ):
             matches.append(element)
     if not matches:
         return None

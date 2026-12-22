@@ -41,6 +41,22 @@ def test_consent_only_page_has_no_extracted_text() -> None:
     assert extraction.text is None
 
 
+def test_cdc_survey_dialog_does_not_become_the_text_of_a_page_of_links() -> None:
+    links = "".join(f'<li><a href="/week-{week}">Key Updates for Week {week}</a></li>' for week in range(44, 50))
+    html = (
+        f"<html><body><main><h1>FluView</h1><ul>{links}</ul></main>"
+        '<div id="redcap-survey-root"><div id="redcap-survey-modal" class="redcap-survey-modal">'
+        '<p class="redcap-survey-optin-question">Thank you for choosing CDC.gov. Your feedback is essential to '
+        "help improve the usability of the website. This survey will take 5-10 minutes to complete. Your "
+        "responses will remain confidential. Would you like to provide feedback?</p>"
+        "<p>Thank you for taking the survey. Click OK below to return to CDC.</p></div></div></body></html>"
+    )
+
+    extraction = _extract_page_text(html, html.encode(), "https://www.cdc.gov/fluview/index.html", 0.0)
+
+    assert "survey" not in (extraction.text or "")
+
+
 def test_xhtml_with_xml_declaration_falls_back_to_original_body() -> None:
     article = " ".join(f"The agency reported {index + 10} filings in district {index}." for index in range(20))
     xhtml = (

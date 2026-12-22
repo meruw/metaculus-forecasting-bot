@@ -382,6 +382,20 @@ class TestDerivedFeedSelection:
     def test_nothing_harvested_is_none(self):
         assert largest_json([]) is None
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/JScript/surveys/redcap-survey-configs.json",
+            "/config/navs/nav.1926-2.json",
+            "/fluview/modules/weekly-collection.json",
+        ],
+    )
+    def test_cdc_site_furniture_is_never_a_feed(self, path):
+        furniture = HarvestedJson(url=f"https://www.cdc.gov{path}", body=b"x" * 9000)
+        feed = HarvestedJson(url="https://www.cdc.gov/wcms/vizdata/measles/cases.json", body=b"x" * 300)
+        assert largest_json([furniture]) is None
+        assert largest_json([furniture, feed]) is feed
+
 
 class TestDerivedFeedLead:
     """The lead is what makes a served feed checkable, so the two provenances read differently."""

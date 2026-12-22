@@ -1055,8 +1055,9 @@ any line-shape metric, and kasa.go.kr's news ticker is withheld with its menu. A
 the chrome floor skips the metric, because precision only ever shortens.
 
 Before extraction, `_strip_consent_widgets` removes subtrees whose DOM identifiers name a known
-consent manager or an explicit consent/banner/preferences container. It does not remove text because
-it mentions cookies, so authored articles about cookie use stay available. Consent controls with
+consent manager or an explicit consent/banner/preferences container, plus the CDC satisfaction-survey
+dialog, which otherwise published as the source text of a page made of links. It does not remove text
+because it mentions cookies, so authored articles about cookie use stay available. Consent controls with
 unrecognized identifiers may still need an explicit identifier added after a captured-page replay.
 
 The precision pass is the one skippable part, and it declines under
